@@ -18,8 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use lofty::config::WriteOptions;
 use lofty::file::TaggedFile;
-use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
+use lofty::picture::{MimeType, Picture, PictureType};
+use lofty::prelude::{Accessor, AudioFile, TagExt, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 use walkdir::WalkDir;
@@ -34,7 +36,7 @@ const SUPPORTED_EXTENSIONS: [&str; 5] = ["mp3", "flac", "ogg", "wav", "m4a"];
 const UNKNOWN_ARTIST: &str = "Неизвестный исполнитель";
 
 /// Cover art larger than this is ignored to keep IPC payloads small.
-const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Separators used between artist and title in file names.
 const NAME_SEPARATORS: [&str; 3] = [" - ", " – ", " — "];
@@ -466,6 +468,85 @@ fn extract_cover(tag: &Tag) -> Option<String> {
     Some(format!("data:{mime};base64,{encoded}"))
 }
 
+/// Write title/artist/album and (optionally) a new front cover into the file's
+/// primary tag and persist it. Empty artist/album remove the corresponding tag;
+/// an empty title is rejected.
+pub fn write_tags(
+    path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    cover: Option<(Vec<u8>, &str)>,
+) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Название не может быть пустым".to_string());
+    }
+    let artist = artist.trim();
+    let album = album.trim();
+
+    let mut tagged =
+        parse_audio(path).map_err(|err| format!("Не удалось прочитать файл: {err}"))?;
+    if tagged.primary_tag().is_none() {
+        let tag_type = tagged.primary_tag_type();
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = if let Some(tag) = tagged.primary_tag_mut() {
+        tag
+    } else if let Some(tag) = tagged.first_tag_mut() {
+        tag
+    } else {
+        return Err("Формат файла не поддерживает теги".to_string());
+    };
+
+    tag.set_title(title.to_string());
+    if artist.is_empty() {
+        tag.remove_artist();
+    } else {
+        tag.set_artist(artist.to_string());
+    }
+    if album.is_empty() {
+        tag.remove_album();
+    } else {
+        tag.set_album(album.to_string());
+    }
+
+    if let Some((bytes, mime)) = cover {
+        let mime_type = match mime {
+            "image/jpeg" => MimeType::Jpeg,
+            "image/png" => MimeType::Png,
+            other => MimeType::Unknown(other.to_string()),
+        };
+        // Replace every existing picture so the new cover is always the first
+        // one `extract_cover` returns (MP4 stores pictures as `Other`).
+        while tag.picture_count() > 0 {
+            tag.remove_picture(0);
+        }
+        tag.push_picture(
+            Picture::unchecked(bytes)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(mime_type)
+                .build(),
+        );
+    }
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|err| format!("Не удалось сохранить теги: {err}"))?;
+    Ok(())
+}
+
+/// Re-read a single audio file after its tags were edited, applying the same
+/// fallbacks as a full scan (embedded cover, local folder cover, file name).
+pub fn read_track_file(path: &Path) -> Result<Track, String> {
+    let mut item = read_track(path)?;
+    if item.track.cover.is_none() {
+        if let Some(dir) = path.parent() {
+            item.track.cover = read_local_cover(dir);
+        }
+    }
+    Ok(resolve_metadata(item, &HashSet::new()))
+}
+
 /// Look up `cover.jpg` / `folder.png` / `front.*` etc. in `dir` and return it
 /// as a data URI. Results (including misses) are cached per directory so a
 /// folder with many tracks reads the filesystem only once.
@@ -518,7 +599,7 @@ fn read_local_cover(dir: &Path) -> Option<String> {
 }
 
 /// Sniff the MIME type of a local cover image from its magic bytes.
-fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {

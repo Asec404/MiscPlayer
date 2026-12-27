@@ -175,7 +175,7 @@
         <div class="settings-panel__head">
           <div>
             <div class="settings-panel__title">Настройки</div>
-            <div class="settings-panel__subtitle">MiscPlayer <span id="settingsVersion">0.3.0</span></div>
+            <div class="settings-panel__subtitle">MiscPlayer <span id="settingsVersion">0.4.0</span></div>
           </div>
           <button class="icon-btn" id="btnSettingsClose" type="button" title="Закрыть настройки" aria-label="Закрыть настройки">
             <span data-icon="close"></span>
@@ -213,6 +213,23 @@
               <span class="switch__track" aria-hidden="true"></span>
             </span>
           </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section__label">Воспроизведение</div>
+          <div class="setting setting--static">
+            <span class="setting__text">
+              <span class="setting__title">Кроссфейд</span>
+              <span class="setting__desc">Плавный переход между треками</span>
+            </span>
+            <span class="setting__value" id="crossfadeValue">Выкл</span>
+          </div>
+          <div class="crossfade-control">
+            <div class="slider" id="crossfadeSlider" tabindex="0" role="slider" aria-label="Длительность кроссфейда" aria-valuemin="0" aria-valuemax="12" aria-valuenow="0" aria-valuetext="Выкл">
+              <div class="slider__track"><div class="slider__fill"></div></div>
+              <div class="slider__thumb"></div>
+            </div>
+          </div>
         </div>
 
         <div class="settings-section">
@@ -296,6 +313,23 @@
         <div class="queue-panel__list" id="queueList"></div>
       </aside>
 
+      <!-- Lyrics side panel (slides over the library, right side) -->
+      <aside class="lyrics-panel" id="lyricsPanel" aria-label="Текст песни" hidden>
+        <div class="lyrics-panel__head">
+          <div class="lyrics-panel__heading">
+            <span class="lyrics-panel__icon" data-icon="lyrics"></span>
+            <div class="lyrics-panel__titles">
+              <div class="lyrics-panel__title">Текст песни</div>
+              <div class="lyrics-panel__subtitle" id="lyricsSubtitle"></div>
+            </div>
+          </div>
+          <button class="icon-btn" id="btnLyricsClose" type="button" title="Закрыть текст" aria-label="Закрыть текст">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+        <div class="lyrics-panel__body" id="lyricsBody"></div>
+      </aside>
+
       <!-- Bottom player bar -->
       <footer class="player" id="player">
         <div class="player__now">
@@ -348,6 +382,9 @@
 
         <div class="player__side">
           <canvas class="visualizer" id="visualizer" aria-hidden="true"></canvas>
+          <button class="icon-btn" id="btnLyrics" type="button" title="Текст песни" aria-label="Текст песни" aria-pressed="false" aria-controls="lyricsPanel">
+            <span data-icon="lyrics"></span>
+          </button>
           <button class="icon-btn queue-btn" id="btnQueue" type="button" title="Очередь воспроизведения" aria-label="Очередь воспроизведения" aria-pressed="false" aria-controls="queuePanel">
             <span data-icon="queue"></span>
             <span class="queue-btn__badge" id="queueBadge" hidden>0</span>
@@ -388,6 +425,10 @@
         <span class="context-menu__icon" data-icon="heartOutline"></span>
         <span id="trackMenuFavLabel">В избранное</span>
       </button>
+      <button class="context-menu__item" type="button" role="menuitem" data-track-action="edit-tags" tabindex="-1">
+        <span class="context-menu__icon" data-icon="edit"></span>
+        <span>Редактировать теги…</span>
+      </button>
       <button class="context-menu__item context-menu__item--danger" type="button" role="menuitem" data-track-action="delete" tabindex="-1">
         <span class="context-menu__icon" data-icon="trash"></span>
         <span id="trackMenuDeleteLabel">Удалить трек</span>
@@ -408,6 +449,48 @@
         <div class="modal__actions">
           <button class="btn btn--ghost" id="btnConfirmCancel" type="button">Отмена</button>
           <button class="btn btn--danger" id="btnConfirmOk" type="button">Удалить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tag editor dialog -->
+    <div class="modal" id="tagDialog" role="dialog" aria-modal="true" aria-labelledby="tagDialogTitle" hidden>
+      <div class="modal__card modal__card--tag">
+        <div class="modal__head">
+          <span class="modal__icon modal__icon--accent" data-icon="edit"></span>
+          <div class="modal__body">
+            <h2 class="modal__title" id="tagDialogTitle">Редактировать теги</h2>
+            <p class="modal__text" id="tagDialogFile"></p>
+          </div>
+        </div>
+        <div class="tag-form">
+          <div class="tag-form__cover">
+            <div class="tag-cover" id="tagCoverPreview"></div>
+            <button class="btn btn--ghost btn--sm" id="btnTagCover" type="button" title="Выбрать файл обложки">
+              <span data-icon="folder"></span>
+              <span>Выбрать обложку…</span>
+            </button>
+            <div class="tag-form__cover-hint" id="tagCoverHint">Текущая обложка</div>
+          </div>
+          <div class="tag-form__fields">
+            <label class="tag-field" for="tagTitle">
+              <span class="tag-field__label">Название</span>
+              <input class="tag-field__input" id="tagTitle" type="text" autocomplete="off" spellcheck="false" maxlength="300" />
+            </label>
+            <label class="tag-field" for="tagArtist">
+              <span class="tag-field__label">Исполнитель</span>
+              <input class="tag-field__input" id="tagArtist" type="text" autocomplete="off" spellcheck="false" maxlength="300" />
+            </label>
+            <label class="tag-field" for="tagAlbum">
+              <span class="tag-field__label">Альбом</span>
+              <input class="tag-field__input" id="tagAlbum" type="text" autocomplete="off" spellcheck="false" maxlength="300" />
+            </label>
+            <div class="tag-form__note" id="tagFormNote" hidden></div>
+          </div>
+        </div>
+        <div class="modal__actions">
+          <button class="btn btn--ghost" id="btnTagCancel" type="button">Отмена</button>
+          <button class="btn btn--accent" id="btnTagSave" type="button">Сохранить</button>
         </div>
       </div>
     </div>
@@ -462,6 +545,7 @@
     </div>
 
     <audio id="audio" preload="metadata" crossorigin="anonymous"></audio>
+    <audio id="audioB" preload="metadata" crossorigin="anonymous"></audio>
 
     <script type="module" src="js/main.js"></script>
   </body>

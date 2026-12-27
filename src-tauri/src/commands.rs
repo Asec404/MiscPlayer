@@ -7,15 +7,18 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
-use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::config::{AppConfig, AppState};
 use crate::history::{HistoryEntry, HistoryState};
+use crate::lyrics::{self, LyricsResult};
 use crate::media::MediaState;
+use crate::metadata;
 use crate::models::{OpenTargetResult, ScanResult, Track};
 use crate::scanner;
 
@@ -728,6 +731,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
         .timeout_global(Some(Duration::from_secs(8)))
@@ -956,6 +960,179 @@ pub fn clear_history(state: State<'_, HistoryState>) -> Result<(), String> {
     state.clear()
 }
 
+/// Look up synced/plain lyrics for a track.
+///
+/// Resolution order: `.lrc` next to the audio file, disk cache, LRCLIB API.
+/// `force = true` ("Повторить поиск") skips the cache and asks LRCLIB again.
+#[tauri::command]
+pub async fn get_lyrics(
+    state: State<'_, AppState>,
+    track_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    force: Option<bool>,
+) -> Result<LyricsResult, String> {
+    let cache_dir = state.data_dir().to_path_buf();
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        lyrics::find_lyrics(
+            Path::new(&track_id),
+            &title,
+            &artist,
+            &album,
+            duration,
+            &cache_dir,
+            force,
+        )
+    })
+    .await
+    .map_err(|err| format!("Не удалось получить текст песни: {err}"))?
+}
+
+/// Update the embedded tags (title, artist, album) and, optionally, replace
+/// the front cover of an audio file. Returns the re-read track.
+#[tauri::command]
+pub async fn update_track_tags(
+    state: State<'_, AppState>,
+    path: String,
+    title: String,
+    artist: String,
+    album: String,
+    cover_path: Option<String>,
+) -> Result<Track, String> {
+    let cache_dir = state.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let audio_path = PathBuf::from(&path);
+        if !audio_path.is_file() {
+            return Err(format!("Файл не найден: {path}"));
+        }
+        if !scanner::is_supported_audio(&audio_path) {
+            return Err("Этот формат файла не поддерживается".to_string());
+        }
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Err("Название не может быть пустым".to_string());
+        }
+        let artist = artist.trim().to_string();
+        let album = album.trim().to_string();
+
+        let mut cover: Option<(Vec<u8>, &'static str)> = None;
+        let mut manual_cover = false;
+        if let Some(cover_path) = cover_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let cover_file = PathBuf::from(cover_path);
+            if !cover_file.is_file() {
+                return Err(format!("Файл обложки не найден: {cover_path}"));
+            }
+            let extension = cover_file
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+                return Err("Поддерживаются обложки JPG, PNG и WebP".to_string());
+            }
+            let raw = std::fs::read(&cover_file)
+                .map_err(|err| format!("Не удалось прочитать обложку: {err}"))?;
+            cover = Some(prepare_cover(raw)?);
+            manual_cover = true;
+        }
+
+        scanner::write_tags(&audio_path, &title, &artist, &album, cover)?;
+
+        if manual_cover || !album.is_empty() {
+            metadata::invalidate_cached_track(&cache_dir, &audio_path.to_string_lossy());
+        }
+
+        scanner::read_track_file(&audio_path)
+    })
+    .await
+    .map_err(|err| format!("Не удалось сохранить теги: {err}"))?
+}
+
+/// Validate an album cover image and bring it within `MAX_COVER_BYTES`.
+///
+/// JPEG/PNG files that already fit are embedded as-is. WebP images (not
+/// universally supported by audio tag containers) and oversized images are
+/// decoded and re-encoded as JPEG, shrinking dimensions when needed.
+fn prepare_cover(raw: Vec<u8>) -> Result<(Vec<u8>, &'static str), String> {
+    let mime = scanner::image_mime(&raw)
+        .ok_or_else(|| "Файл не является изображением JPG, PNG или WebP".to_string())?;
+    match mime {
+        "image/jpeg" | "image/png" if raw.len() <= scanner::MAX_COVER_BYTES => {
+            let mime = if mime == "image/png" {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            return Ok((raw, mime));
+        }
+        "image/jpeg" | "image/png" | "image/webp" => {}
+        _ => return Err("Поддерживаются обложки JPG, PNG и WebP".to_string()),
+    }
+
+    let mut current = image::load_from_memory(&raw)
+        .map_err(|_| "Не удалось прочитать изображение обложки".to_string())?;
+    let mut quality: u8 = 90;
+    for _ in 0..8 {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
+        current
+            .write_with_encoder(encoder)
+            .map_err(|err| format!("Не удалось сжать обложку: {err}"))?;
+        let encoded = cursor.into_inner();
+        if encoded.len() <= scanner::MAX_COVER_BYTES {
+            return Ok((encoded, "image/jpeg"));
+        }
+        if quality > 70 {
+            quality -= 15;
+        } else {
+            let width = ((current.width() as f64) * 0.75).round().max(1.0) as u32;
+            let height = ((current.height() as f64) * 0.75).round().max(1.0) as u32;
+            if width <= 64 && height <= 64 {
+                break;
+            }
+            current = current.resize(width, height, image::imageops::FilterType::Lanczos3);
+        }
+    }
+    Err("Не удалось уменьшить обложку до 4 МБ".to_string())
+}
+
+/// Maximum image size accepted for the tag-editor cover preview.
+const MAX_PREVIEW_BYTES: u64 = 24 * 1024 * 1024;
+
+/// Read a user-picked image as a data URI for the tag-editor preview.
+///
+/// The asset protocol only covers a few static folders, while the native file
+/// dialog may return a path anywhere on disk, so the preview is read directly.
+#[tauri::command]
+pub async fn preview_cover(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = PathBuf::from(path.trim());
+        if !file.is_file() {
+            return Err("Файл обложки не найден".to_string());
+        }
+        let meta = std::fs::metadata(&file)
+            .map_err(|err| format!("Не удалось прочитать обложку: {err}"))?;
+        if meta.len() > MAX_PREVIEW_BYTES {
+            return Err("Файл обложки слишком большой".to_string());
+        }
+        let raw =
+            std::fs::read(&file).map_err(|err| format!("Не удалось прочитать обложку: {err}"))?;
+        let mime = scanner::image_mime(&raw)
+            .ok_or_else(|| "Файл не является изображением JPG, PNG или WebP".to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        Ok(format!("data:{mime};base64,{encoded}"))
+    })
+    .await
+    .map_err(|err| format!("Не удалось прочитать обложку: {err}"))?
+}
+
 /// Extract the first non-flag argument after the executable name.
 /// Used for "Открыть с помощью" / `MiscPlayer.exe <folder-or-file>`.
 pub(crate) fn extract_target_arg(args: &[String]) -> Option<String> {
@@ -1035,6 +1212,36 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.2.1"));
         assert_eq!(version_parts("v0.2.1"), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn prepare_cover_passes_small_png_and_converts_webp() {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(32, 32, |x, y| {
+            image::Rgba([(x * 8) as u8, (y * 8) as u8, 120, 255])
+        }));
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        let png = png.into_inner();
+        let (out, mime) = prepare_cover(png.clone()).expect("png cover");
+        assert_eq!(mime, "image/png");
+        assert_eq!(out, png);
+
+        let mut webp = std::io::Cursor::new(Vec::new());
+        let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+        image.write_with_encoder(encoder).expect("encode webp");
+        let webp = webp.into_inner();
+        assert_eq!(scanner::image_mime(&webp), Some("image/webp"));
+        let (out, mime) = prepare_cover(webp).expect("webp cover");
+        assert_eq!(mime, "image/jpeg");
+        assert!(out.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(out.len() <= scanner::MAX_COVER_BYTES);
+        assert!(image::load_from_memory(&out).is_ok());
+
+        let err = prepare_cover(b"not an image".to_vec()).unwrap_err();
+        assert!(err.contains("JPG"));
     }
 
     #[test]

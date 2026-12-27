@@ -68,6 +68,8 @@ pub struct AppConfig {
     pub sort_dir: String,
     /// Apply ReplayGain tags for volume normalisation.
     pub normalize_volume: bool,
+    /// Crossfade duration between tracks in seconds (0..=12, 0 = off).
+    pub crossfade_sec: u32,
 }
 
 impl Default for AppConfig {
@@ -96,6 +98,7 @@ impl Default for AppConfig {
             sort_field: None,
             sort_dir: "asc".to_string(),
             normalize_volume: false,
+            crossfade_sec: 0,
         }
     }
 }
@@ -160,6 +163,7 @@ impl AppConfig {
         }
         self.window_width = self.window_width.clamp(820, 10_000);
         self.window_height = self.window_height.clamp(540, 10_000);
+        self.crossfade_sec = self.crossfade_sec.min(12);
         self
     }
 }

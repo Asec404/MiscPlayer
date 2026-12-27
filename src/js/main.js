@@ -11,7 +11,7 @@ import { hydrateIcons } from "./icons.js";
 import { attachSlider, setSlider } from "./slider.js";
 import { computeStats, renderHistory, renderOverview } from "./stats.js";
 import * as ui from "./ui.js";
-import { clamp, debounce, formatTime, normalizeText, pluralRu, tracksLabel } from "./utils.js";
+import { basename, clamp, debounce, formatTime, normalizeText, pluralRu, tracksLabel } from "./utils.js";
 import { Visualizer } from "./visualizer.js";
 
 const DEFAULT_CONFIG = {
@@ -38,6 +38,7 @@ const DEFAULT_CONFIG = {
   sortField: null,
   sortDir: "asc",
   normalizeVolume: false,
+  crossfadeSec: 0,
 };
 
 const REPEAT_ORDER = ["off", "all", "one"];
@@ -76,8 +77,9 @@ const state = {
   statsPeriod: "30",
 };
 
-const audio = ui.els.audio;
-const engine = new AudioEngine(audio);
+const engine = new AudioEngine(ui.els.audio, ui.els.audioB);
+// The currently active deck element. Reassigned whenever a crossfade swaps decks.
+let audio = engine.activeAudio;
 const visualizer = new Visualizer(ui.els.visualizer, engine);
 
 let eqUI = null;
@@ -90,9 +92,23 @@ let applyingCompact = false;
 let settingsOpen = false;
 let queueOpen = false;
 let statsOpen = false;
+let lyricsOpen = false;
+let lyrics = {
+  trackId: null,
+  status: "idle", // idle | loading | synced | plain | none | error
+  source: "",
+  lines: [],
+  activeIndex: -1,
+  requestId: 0,
+};
+let tagEditingId = null;
+let tagCoverPath = null;
+let tagBusy = false;
+let tagFocusId = null;
 let sleepTimer = null;
 let autoRefreshRetry = 0;
 let autoRefreshSilentOnce = false;
+let skipAutoRefreshUntil = 0;
 let contextTrackIds = [];
 let confirmAction = null;
 let confirmBusy = false;
@@ -586,13 +602,24 @@ async function togglePlay() {
     if (audio.ended) seekTo(0, { persist: false });
     await play();
   } else {
-    audio.pause();
+    pauseActiveDeck();
   }
+}
+
+/** Pause the active deck, cancelling any crossfade in progress first. */
+function pauseActiveDeck() {
+  if (engine.crossfading) engine.cancelCrossfade();
+  audio = engine.activeAudio;
+  audio.pause();
 }
 
 async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
   const track = state.tracks[index];
   if (!track) return;
+
+  // A manual switch always wins over a running crossfade.
+  if (engine.crossfading) engine.cancelCrossfade();
+  audio = engine.activeAudio;
 
   const same = audio.dataset.trackId === track.id && state.currentIndex === index;
   state.currentIndex = index;
@@ -627,6 +654,7 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
   if (!same) ui.updateProgress(pendingSeek ?? 0, effectiveDuration());
   ui.revealCurrent(track.id);
   syncMediaMetadata(track);
+  if (!same) resetLyricsForTrack(track);
   if (!autoplay) syncMediaPlayback();
 
   if (autoplay) await play();
@@ -713,6 +741,8 @@ function pickNextIndex({ auto = false } = {}) {
 
 /** End of queue with repeat off: stop and rewind the last track. */
 function finishPlaylist() {
+  if (engine.crossfading) engine.cancelCrossfade();
+  audio = engine.activeAudio;
   audio.pause();
   state.isPlaying = false;
   try {
@@ -780,6 +810,87 @@ async function handleRowActivate(index) {
     return;
   }
   await loadTrack(index, { autoplay: true, startAt: 0 });
+}
+
+/* ==========================================================================
+   Crossfade between tracks
+   ========================================================================== */
+
+/**
+ * Start a crossfade into the next track when the active one is close to its
+ * end. The next track is chosen with the same queue / shuffle / repeat rules
+ * as a normal automatic advance.
+ */
+function maybeStartCrossfade() {
+  if (engine.crossfading) return;
+  if (!state.isPlaying || state.seeking) return;
+  const track = currentTrack();
+  if (!track) return;
+  if (state.config.repeat === "one") return;
+  if (sleepTimer?.mode === "end" || sleepTimer?.fading) return;
+  const configured = clamp(Math.round(Number(state.config.crossfadeSec) || 0), 0, 12);
+  if (configured <= 0) return;
+  const dur = effectiveDuration();
+  if (dur <= 0) return;
+  const position = audio.currentTime || 0;
+  if (position <= 0) return;
+  // A track shorter than the configured crossfade uses half its length so the
+  // fade never swallows the whole track and chains into another one instantly.
+  const fade = Math.min(configured, dur / 2);
+  if (dur - position > fade) return;
+  const nextIndex = pickNextIndex({ auto: true });
+  if (nextIndex < 0) return;
+  void startCrossfadeTo(nextIndex, fade);
+}
+
+/** Load `nextIndex` on the idle deck, update the UI and ramp the two decks. */
+async function startCrossfadeTo(nextIndex, fadeSeconds) {
+  const nextTrackObj = state.tracks[nextIndex];
+  if (!nextTrackObj) return;
+
+  // Finish the outgoing track's listening session at the transition point.
+  flushHistoryProgress();
+  void finalizeHistorySession(true);
+
+  const nextAudio = engine.activateInactive();
+  audio = nextAudio;
+
+  duration =
+    Number.isFinite(nextTrackObj.duration) && nextTrackObj.duration > 0 ? nextTrackObj.duration : 0;
+  pendingSeek = null;
+  state.seeking = false;
+  state.seekPreview = 0;
+  state.currentIndex = nextIndex;
+  state.config.lastTrack = nextTrackObj.id;
+  state.config.position = 0;
+
+  nextAudio.dataset.trackId = nextTrackObj.id;
+  nextAudio.src = api.convertFileSrc(nextTrackObj.path);
+  nextAudio.load();
+
+  applyNormalization(nextTrackObj);
+  updateTrayTooltipFor(nextTrackObj);
+  ui.updatePlayButtons(true);
+  ui.updateNowPlaying(nextTrackObj);
+  ui.syncPlayingState(nextTrackObj.id, true);
+  ui.updateProgress(0, duration);
+  ui.revealCurrent(nextTrackObj.id);
+  syncLibraryActionButtons();
+  syncMediaMetadata(nextTrackObj);
+  syncMediaPlayback();
+  saveConfigSoon();
+  resetLyricsForTrack(nextTrackObj);
+
+  try {
+    await engine.resume();
+    await nextAudio.play();
+    engine.startCrossfade(fadeSeconds);
+  } catch (err) {
+    console.error("crossfade playback failed", err);
+    audio.dataset.trackId = "";
+    engine.cancelCrossfade();
+    await loadTrack(nextIndex, { autoplay: true, startAt: 0 });
+  }
 }
 
 /* ==========================================================================
@@ -854,9 +965,215 @@ function setQueueOpen(open) {
   if (next) {
     setSettingsOpen(false);
     setEqOpen(false);
+    closeLyrics();
     closeTrackMenu();
   }
   ui.setQueueOpen(next);
+}
+
+/* ==========================================================================
+   Lyrics panel (local .lrc → cache → LRCLIB)
+   ========================================================================== */
+
+const LRC_TIME_GLOBAL = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+const LRC_TIME_STRIP = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+const LRC_WORD_TIME = /<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g;
+
+/** Parse LRC text into sorted `{ time, text }` lines (supports multiple tags per line). */
+function parseLrc(text) {
+  const lines = [];
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const stamps = [];
+    LRC_TIME_GLOBAL.lastIndex = 0;
+    let match;
+    while ((match = LRC_TIME_GLOBAL.exec(rawLine)) !== null) {
+      const minutes = Number(match[1]) || 0;
+      const seconds = Number(match[2]) || 0;
+      const fraction = match[3] != null ? Number(match[3]) / 10 ** match[3].length : 0;
+      stamps.push(minutes * 60 + seconds + fraction);
+    }
+    if (stamps.length === 0) continue;
+    const content = rawLine
+      .replace(LRC_TIME_STRIP, "")
+      .replace(LRC_WORD_TIME, "")
+      .trim();
+    if (!content) continue;
+    for (const time of stamps) lines.push({ time, text: content });
+  }
+  lines.sort((a, b) => a.time - b.time);
+  return lines;
+}
+
+function lyricsSourceLabel(source, synced) {
+  const kind = synced ? "Синхронизированный текст" : "Текст песни";
+  if (source === "lrc") return `${kind} · файл .lrc`;
+  if (source === "lrclib") return `${kind} · LRCLIB`;
+  return kind;
+}
+
+function setLyricsOpen(open) {
+  const next = Boolean(open) && !state.config.compact;
+  if (!next) {
+    closeLyrics();
+    return;
+  }
+  lyricsOpen = true;
+  setSettingsOpen(false);
+  setEqOpen(false);
+  setQueueOpen(false);
+  closeTrackMenu();
+  ui.setLyricsOpen(true);
+
+  const track = currentTrack();
+  if (!track) {
+    lyrics.trackId = null;
+    lyrics.status = "none";
+    lyrics.lines = [];
+    lyrics.activeIndex = -1;
+    ui.updateLyricsSubtitle("");
+    ui.renderLyricsState({
+      title: "Трек не выбран",
+      text: "Включите трек из библиотеки, чтобы увидеть его текст.",
+    });
+    return;
+  }
+  if (lyrics.trackId !== track.id || lyrics.status === "idle") {
+    void loadLyrics({ track });
+  } else if (lyrics.status === "synced") {
+    syncLyricsToTime();
+  }
+}
+
+function closeLyrics() {
+  if (!lyricsOpen) return;
+  lyricsOpen = false;
+  ui.setLyricsOpen(false);
+}
+
+async function loadLyrics({ track = currentTrack(), force = false } = {}) {
+  if (!track) return;
+  const requestId = ++lyrics.requestId;
+  lyrics.trackId = track.id;
+  lyrics.status = "loading";
+  lyrics.source = "";
+  lyrics.lines = [];
+  lyrics.activeIndex = -1;
+  ui.updateLyricsSubtitle("");
+  ui.resetLyricsActive();
+  ui.renderLyricsLoading(
+    "Ищем текст…",
+    "Проверяем файл .lrc рядом с треком, кэш и базу LRCLIB",
+  );
+
+  let result = null;
+  let error = null;
+  try {
+    result = await api.getLyrics(
+      track.id,
+      track.title || "",
+      track.artist || "",
+      track.album || "",
+      effectiveDuration(),
+      force,
+    );
+  } catch (err) {
+    error = err;
+  }
+
+  if (requestId !== lyrics.requestId) return;
+  if (lyrics.trackId !== currentId()) return;
+
+  if (error) {
+    lyrics.status = "error";
+    lyrics.source = "";
+    lyrics.lines = [];
+    lyrics.activeIndex = -1;
+    ui.updateLyricsSubtitle("Ошибка поиска");
+    ui.renderLyricsState({
+      title: "Не удалось загрузить текст",
+      text: `${errorText(error)}. Проверьте подключение к интернету и попробуйте ещё раз.`,
+      retryLabel: "Повторить поиск",
+    });
+    return;
+  }
+
+  const syncedText = typeof result?.syncedLyrics === "string" ? result.syncedLyrics : "";
+  const plainText = typeof result?.plainLyrics === "string" ? result.plainLyrics : "";
+  const source = typeof result?.source === "string" ? result.source : "";
+  const lines = syncedText ? parseLrc(syncedText) : [];
+
+  if (lines.length > 0) {
+    lyrics.status = "synced";
+    lyrics.source = source;
+    lyrics.lines = lines;
+    lyrics.activeIndex = -1;
+    ui.updateLyricsSubtitle(lyricsSourceLabel(source, true));
+    ui.renderLyricsSynced(lines);
+    syncLyricsToTime();
+    return;
+  }
+
+  if (plainText.trim().length > 0) {
+    lyrics.status = "plain";
+    lyrics.source = source;
+    lyrics.lines = [];
+    lyrics.activeIndex = -1;
+    ui.updateLyricsSubtitle(lyricsSourceLabel(source, false));
+    ui.renderLyricsPlain(plainText.trim());
+    return;
+  }
+
+  lyrics.status = "none";
+  lyrics.source = source;
+  lyrics.lines = [];
+  lyrics.activeIndex = -1;
+  ui.updateLyricsSubtitle("Текст не найден");
+  ui.renderLyricsState({
+    title: "Текст не найден",
+    text: "Для этого трека нет синхронизированного или обычного текста. Можно повторить поиск в LRCLIB или положить рядом с аудиофайлом одноимённый .lrc.",
+    retryLabel: "Повторить поиск",
+  });
+}
+
+/** Reset lyrics when the current track changes; reloads them if the panel is open. */
+function resetLyricsForTrack(track) {
+  lyrics.requestId++;
+  lyrics.trackId = track ? track.id : null;
+  lyrics.status = "idle";
+  lyrics.source = "";
+  lyrics.lines = [];
+  lyrics.activeIndex = -1;
+  ui.resetLyricsActive();
+  if (!lyricsOpen) return;
+  if (track) {
+    void loadLyrics({ track });
+    return;
+  }
+  ui.updateLyricsSubtitle("");
+  ui.renderLyricsState({
+    title: "Трек не выбран",
+    text: "Включите трек из библиотеки, чтобы увидеть его текст.",
+  });
+}
+
+/** Highlight the line that matches the active deck's current position. */
+function syncLyricsToTime() {
+  if (!lyricsOpen || lyrics.status !== "synced" || lyrics.lines.length === 0) return;
+  const position = (audio.currentTime || 0) + 0.2;
+  let index = -1;
+  for (let i = 0; i < lyrics.lines.length; i++) {
+    if (lyrics.lines[i].time <= position) index = i;
+    else break;
+  }
+  if (index === lyrics.activeIndex) return;
+  lyrics.activeIndex = index;
+  ui.setLyricsActiveLine(index);
+}
+
+function retryLyrics() {
+  const track = currentTrack();
+  if (!track) return;
+  void loadLyrics({ track, force: true });
 }
 
 /* ==========================================================================
@@ -956,7 +1273,13 @@ function finalizeHistorySession(completed = false) {
    <audio> element events
    -------------------------------------------------------------------------- */
 
-function onLoadedMetadata() {
+/** Ignore events coming from the outgoing deck while a crossfade is running. */
+function isActiveDeckEvent(event) {
+  return !event || event.currentTarget === audio;
+}
+
+function onLoadedMetadata(event) {
+  if (!isActiveDeckEvent(event)) return;
   if (Number.isFinite(audio.duration) && audio.duration > 0) duration = audio.duration;
 
   if (pendingSeek != null) {
@@ -977,14 +1300,16 @@ function onLoadedMetadata() {
   if (currentTrack() && lastMediaDuration <= 0) syncMediaMetadata(currentTrack());
 }
 
-function onDurationChange() {
+function onDurationChange(event) {
+  if (!isActiveDeckEvent(event)) return;
   if (Number.isFinite(audio.duration) && audio.duration > 0) {
     duration = audio.duration;
     if (!state.seeking) ui.updateProgress(pendingSeek ?? audio.currentTime ?? 0, duration);
   }
 }
 
-function onTimeUpdate() {
+function onTimeUpdate(event) {
+  if (!isActiveDeckEvent(event)) return;
   if (state.seeking || !currentTrack()) return;
   if (state.isPlaying) {
     ensureHistorySession();
@@ -993,6 +1318,8 @@ function onTimeUpdate() {
   const position = audio.currentTime || 0;
   state.config.position = position;
   ui.updateProgress(position, effectiveDuration());
+  syncLyricsToTime();
+  maybeStartCrossfade();
 
   const now = Date.now();
   if (state.isPlaying && now - lastPeriodicSave > 5000) {
@@ -1002,7 +1329,8 @@ function onTimeUpdate() {
   }
 }
 
-function onPlay() {
+function onPlay(event) {
+  if (!isActiveDeckEvent(event)) return;
   state.isPlaying = true;
   ensureHistorySession();
   ui.updatePlayButtons(true);
@@ -1012,20 +1340,22 @@ function onPlay() {
   saveConfigSoon();
 }
 
-function onPause() {
+function onPause(event) {
+  if (!isActiveDeckEvent(event)) return;
   state.isPlaying = false;
   checkpointHistorySession();
   ui.updatePlayButtons(false);
   ui.syncPlayingState(currentId(), false);
   visualizer.setPlaying(false);
-  if (currentTrack()) {
+  if (currentTrack() && audio.dataset.trackId === currentId()) {
     state.config.position = audio.currentTime || 0;
     saveConfigSoon();
   }
   syncMediaPlayback();
 }
 
-function onAudioError() {
+function onAudioError(event) {
+  if (!isActiveDeckEvent(event)) return;
   if (!audio.error || !audio.dataset.trackId) return;
   const track = currentTrack();
   ui.showToast(`Не удалось открыть файл${track ? ` «${track.title}»` : ""}`, "error");
@@ -1035,20 +1365,32 @@ function onAudioError() {
   visualizer.setPlaying(false);
 }
 
+function onEnded(event) {
+  if (!isActiveDeckEvent(event)) return;
+  flushHistoryProgress();
+  void finalizeHistorySession(true);
+  if (sleepTimer?.mode === "end") {
+    clearSleepTimer();
+    finishPlaylist();
+    ui.showToast("Таймер сна: воспроизведение остановлено", "info");
+    return;
+  }
+  if (sleepTimer?.fading) {
+    clearSleepTimer();
+    finishPlaylist();
+    return;
+  }
+  void nextTrack({ auto: true });
+}
+
 /* ==========================================================================
    Library loading / scanning
    ========================================================================== */
 
 function resetPlaybackState({ clearSaved = true } = {}) {
   finalizeHistorySession(false);
-  if (!audio.paused) audio.pause();
-  audio.removeAttribute("src");
-  audio.dataset.trackId = "";
-  try {
-    audio.load(); // release the previous file handle (e.g. before a rescan)
-  } catch {
-    /* ignore */
-  }
+  engine.stopAll();
+  audio = engine.activeAudio;
   state.currentIndex = -1;
   duration = 0;
   pendingSeek = null;
@@ -1057,6 +1399,7 @@ function resetPlaybackState({ clearSaved = true } = {}) {
   state.seekPreview = 0;
   applyNormalization(null);
   updateTrayTooltipFor(null);
+  resetLyricsForTrack(null);
 
   ui.updateNowPlaying(null);
   ui.updatePlayButtons(false);
@@ -1191,6 +1534,13 @@ const scheduleAutoRefresh = debounce(() => {
 
 async function handleLibraryChanged() {
   if (!state.config.autoRefresh || !state.config.musicFolder) return;
+  // A tag write performed by the app itself changes the folder signature; its
+  // watcher event must not rescan and replace the freshly merged track (which
+  // would drop a cover preserved by the tag editor).
+  if (performance.now() < skipAutoRefreshUntil) {
+    skipAutoRefreshUntil = 0;
+    return;
+  }
   if (state.loading) {
     window.clearTimeout(autoRefreshRetry);
     autoRefreshRetry = window.setTimeout(() => void handleLibraryChanged(), 1500);
@@ -1286,6 +1636,7 @@ function openTrackMenuForRow(row, x, y) {
   setSettingsOpen(false);
   setEqOpen(false);
   setQueueOpen(false);
+  closeLyrics();
   closeTrackMenu();
   const ids =
     state.selection.has(id) && state.selection.size > 1 ? selectedIds() : [id];
@@ -1294,7 +1645,12 @@ function openTrackMenuForRow(row, x, y) {
     if (ids.includes(rowEl.dataset.id)) rowEl.classList.add("is-context-target");
   }
   const allFavorite = ids.every((trackId) => state.favorites.has(trackId));
-  ui.prepareTrackMenu({ canReveal: ids.length === 1, allFavorite, deleteCount: ids.length });
+  ui.prepareTrackMenu({
+    canReveal: ids.length === 1,
+    canEdit: ids.length === 1,
+    allFavorite,
+    deleteCount: ids.length,
+  });
   ui.showTrackMenu(x, y);
   ui.focusTrackMenuItem(0);
 }
@@ -1446,6 +1802,10 @@ async function confirmDeleteTracks() {
   if (wasCurrent) {
     // Release the <audio> file handle before the file is moved to the bin.
     resetPlaybackState({ clearSaved: true });
+  } else {
+    // A deck may still hold one of the files (e.g. the outgoing side of a
+    // running crossfade); unload it so Windows does not block the delete.
+    for (const track of tracks) engine.releaseTrack(track.id);
   }
 
   const removed = [];
@@ -1525,6 +1885,163 @@ function confirmCurrentAction() {
 }
 
 /* ==========================================================================
+   Tag editor (title / artist / album / cover via lofty)
+   ========================================================================== */
+
+function openTagEditor(id) {
+  const index = state.trackIndex.get(id);
+  const track = index != null ? state.tracks[index] : null;
+  if (!track) return;
+  closeTrackMenu();
+  tagEditingId = track.id;
+  tagCoverPath = null;
+  tagBusy = false;
+  tagFocusId = track.id;
+  ui.openTagDialog({
+    fileName: track.fileName || basename(track.path),
+    title: track.title || "",
+    artist: track.artist || "",
+    album: track.album || "",
+    cover: track.cover || null,
+  });
+}
+
+function closeTagDialog({ restoreFocus = false } = {}) {
+  if (tagBusy) return;
+  const focusId = tagFocusId;
+  tagEditingId = null;
+  tagCoverPath = null;
+  tagFocusId = null;
+  ui.closeTagDialog();
+  if (restoreFocus) focusTrackRow(focusId);
+}
+
+async function pickTagCover() {
+  if (tagBusy || !isTauri || tagEditingId == null) return;
+  try {
+    const selected = await api.openFileDialog({
+      title: "Выбрать обложку",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Изображения", extensions: ["jpg", "jpeg", "png", "webp"] }],
+    });
+    const path = Array.isArray(selected) ? selected[0] : selected;
+    if (typeof path !== "string" || !path) return;
+    if (tagEditingId == null) return;
+    tagCoverPath = path;
+    ui.setTagNote("");
+    try {
+      const preview = await api.previewCover(path);
+      if (tagEditingId == null || tagCoverPath !== path) return;
+      ui.setTagCoverPreview(preview, `Новая обложка: ${basename(path)}`);
+    } catch {
+      // Unreadable/unsupported image: keep the preview placeholder, the
+      // backend validates the file again when saving.
+      if (tagEditingId == null || tagCoverPath !== path) return;
+      ui.setTagCoverPreview(null, `Новая обложка: ${basename(path)}`);
+    }
+  } catch (err) {
+    ui.showToast(`Не удалось открыть диалог выбора файла: ${errorText(err)}`, "error");
+  }
+}
+
+async function saveTagDialog() {
+  if (tagBusy || tagEditingId == null) return;
+  const index = state.trackIndex.get(tagEditingId);
+  const track = index != null ? state.tracks[index] : null;
+  if (!track) {
+    closeTagDialog();
+    return;
+  }
+  const title = ui.els.tagTitle.value.trim();
+  const artist = ui.els.tagArtist.value.trim();
+  const album = ui.els.tagAlbum.value.trim();
+  if (!title) {
+    ui.setTagNote("Название не может быть пустым", "error");
+    ui.els.tagTitle.focus();
+    return;
+  }
+
+  // Windows keeps a file locked while a media element has it loaded, so any
+  // deck holding this track is paused and unloaded before rewriting the tags.
+  let resumePosition = 0;
+  let resumePlaying = false;
+  let needsReload = false;
+  const loadedInActive = audio.dataset.trackId === track.id;
+  const loadedInAny = engine.decks.some((deck) => deck.el.dataset.trackId === track.id);
+  if (loadedInAny) {
+    if (engine.crossfading) engine.cancelCrossfade();
+    audio = engine.activeAudio;
+    if (loadedInActive) {
+      resumePosition = audio.currentTime || state.config.position || 0;
+      resumePlaying = state.isPlaying;
+      needsReload = true;
+      if (!audio.paused) audio.pause();
+    }
+    engine.releaseTrack(track.id);
+  }
+
+  tagBusy = true;
+  ui.setTagBusy(true);
+  ui.setTagNote("");
+
+  let updated = null;
+  let error = null;
+  try {
+    updated = await api.updateTrackTags(track.path, title, artist, album, tagCoverPath);
+  } catch (err) {
+    error = err;
+  }
+
+  if (error) {
+    tagBusy = false;
+    ui.setTagBusy(false);
+    ui.setTagNote(errorText(error), "error");
+    ui.showToast(`Не удалось сохранить теги: ${errorText(error)}`, "error");
+    if (needsReload) {
+      await loadTrack(index, { autoplay: resumePlaying, startAt: resumePosition });
+    }
+    return;
+  }
+
+  const next = { ...track, ...(updated && typeof updated === "object" ? updated : {}) };
+  next.id = track.id;
+  next.path = track.path;
+  next.fileName = next.fileName || track.fileName;
+  // Keep the previous (e.g. online) cover when the file still has none and no
+  // new image was chosen; a chosen image is returned embedded in `updated`.
+  if (!next.cover && !tagCoverPath && track.cover) next.cover = track.cover;
+  state.tracks[index] = next;
+  // Our own tag write changes the folder signature; skip the watcher rescan it
+  // triggers so the merged track (and preserved cover) is not overwritten.
+  skipAutoRefreshUntil = performance.now() + 6000;
+
+  tagBusy = false;
+  tagEditingId = null;
+  tagCoverPath = null;
+  tagFocusId = null;
+  ui.closeTagDialog();
+
+  renderLibrary({ preserveScroll: true });
+  focusTrackRow(track.id);
+  renderQueue();
+  updateLibraryChrome();
+  saveConfigSoon();
+
+  if (state.currentIndex === index) {
+    if (needsReload) {
+      await loadTrack(index, { autoplay: resumePlaying, startAt: resumePosition });
+    } else {
+      ui.updateNowPlaying(next);
+      syncMediaMetadata(next);
+      updateTrayTooltipFor(next);
+      resetLyricsForTrack(next);
+    }
+  }
+  ui.showToast("Теги сохранены", "success");
+}
+
+/* ==========================================================================
    Statistics dialog
    ========================================================================== */
 
@@ -1572,6 +2089,7 @@ async function openStats(tab) {
   setSettingsOpen(false);
   setEqOpen(false);
   setQueueOpen(false);
+  closeLyrics();
   closeTrackMenu();
   if (tab === "overview" || tab === "history") state.statsTab = tab;
   statsOpen = true;
@@ -1735,6 +2253,7 @@ async function applyCompact(compact) {
       setSettingsOpen(false);
       setEqOpen(false);
       setQueueOpen(false);
+      closeLyrics();
       closeStats();
       closeTrackMenu();
     }
@@ -1792,10 +2311,10 @@ async function handlePlayerAction(action) {
       if (audio.paused) await play();
       break;
     case "pause":
-      if (!audio.paused) audio.pause();
+      if (!audio.paused) pauseActiveDeck();
       break;
     case "stop":
-      audio.pause();
+      pauseActiveDeck();
       seekTo(0);
       syncMediaPlayback();
       break;
@@ -1824,6 +2343,7 @@ function setSettingsOpen(open) {
     closeTrackMenu();
     setEqOpen(false);
     setQueueOpen(false);
+    closeLyrics();
     ui.setUpdateStatus("");
   }
   ui.setSettingsOpen(settingsOpen);
@@ -1900,6 +2420,14 @@ function changeNormalization(enabled) {
       "info",
     );
   }
+}
+
+/** Change the crossfade duration (0..12 s); takes effect on the next transition. */
+function changeCrossfade(seconds, { persist = true } = {}) {
+  const next = clamp(Math.round(Number(seconds) || 0), 0, 12);
+  state.config.crossfadeSec = next;
+  ui.updateCrossfadeUI(next);
+  if (persist) saveConfigSoon();
 }
 
 let updateCheckBusy = false;
@@ -2016,7 +2544,7 @@ function startSleepFade(timer) {
     if (progress >= 1) {
       window.clearInterval(timer.fadeId);
       timer.fadeId = 0;
-      audio.pause();
+      pauseActiveDeck();
       clearSleepTimer();
       ui.showToast("Таймер сна: воспроизведение остановлено", "info");
     }
@@ -2078,6 +2606,7 @@ function setEqOpen(open) {
   if (open) {
     setSettingsOpen(false);
     setQueueOpen(false);
+    closeLyrics();
     closeTrackMenu();
   }
   if (open) eqUI.open();
@@ -2150,6 +2679,11 @@ function initSliders() {
     onInput: (fraction) => setVolume(fraction, { persist: false }),
     onCommit: (fraction) => setVolume(fraction, { persist: true }),
   });
+  attachSlider(ui.els.crossfadeSlider, {
+    step: 1 / 12,
+    onInput: (fraction) => changeCrossfade(fraction * 12, { persist: false }),
+    onCommit: (fraction) => changeCrossfade(fraction * 12, { persist: true }),
+  });
 }
 
 /* ==========================================================================
@@ -2178,6 +2712,27 @@ function onGlobalKeydown(event) {
           ? ui.els.btnConfirmCancel
           : ui.els.btnConfirmOk;
       if (!next.disabled) next.focus();
+    }
+    return;
+  }
+
+  // The tag editor dialog is modal: block global shortcuts, trap Tab inside
+  // its fields/buttons and close on Escape unless a save is in progress.
+  if (!ui.els.tagDialog.hidden) {
+    if (event.code === "Escape" && !tagBusy) {
+      event.preventDefault();
+      closeTagDialog({ restoreFocus: true });
+    } else if (event.key === "Tab") {
+      const focusable = [
+        ...ui.els.tagDialog.querySelectorAll("input:not([disabled]), button:not([disabled])"),
+      ].filter((el) => !el.hidden && el.offsetParent !== null);
+      if (focusable.length === 0) return;
+      event.preventDefault();
+      const current = focusable.indexOf(document.activeElement);
+      const nextIndex = event.shiftKey
+        ? (current - 1 + focusable.length) % focusable.length
+        : (current + 1) % focusable.length;
+      focusable[nextIndex].focus();
     }
     return;
   }
@@ -2220,6 +2775,11 @@ function onGlobalKeydown(event) {
       setQueueOpen(false);
       return;
     }
+    if (lyricsOpen) {
+      event.preventDefault();
+      closeLyrics();
+      return;
+    }
   }
 
   // Ctrl+F focuses the search field from anywhere (even while typing).
@@ -2260,6 +2820,7 @@ function onGlobalKeydown(event) {
     case "Escape":
       if (settingsOpen) setSettingsOpen(false);
       else if (queueOpen) setQueueOpen(false);
+      else if (lyricsOpen) closeLyrics();
       else if (eqUI?.isOpen) setEqOpen(false);
       else if (state.selection.size > 0) clearSelection();
       else if (state.isFullscreen) void setFullscreen(false);
@@ -2654,6 +3215,26 @@ function bindEvents() {
     setQueueOpen(false);
   });
 
+  // Lyrics side panel
+  ui.els.btnLyrics.addEventListener("click", (event) => {
+    event.stopPropagation();
+    setLyricsOpen(!lyricsOpen);
+  });
+  ui.els.btnLyricsClose.addEventListener("click", () => closeLyrics());
+  ui.els.lyricsBody.addEventListener("click", (event) => {
+    const retry = event.target.closest("[data-lyrics-retry]");
+    if (retry) {
+      retryLyrics();
+      return;
+    }
+    const line = event.target.closest(".lyrics-line");
+    if (!line) return;
+    const time = Number(line.dataset.lyricsTime);
+    if (!Number.isFinite(time)) return;
+    seekTo(time);
+    syncLyricsToTime();
+  });
+
   // Track context menu (right-click / ContextMenu key)
   ui.els.trackMenu.addEventListener("click", (event) => {
     const item = event.target.closest("[data-track-action]");
@@ -2663,6 +3244,7 @@ function bindEvents() {
     closeTrackMenu();
     if (ids.length === 0) return;
     if (action === "reveal") void revealTrackById(ids[0]);
+    else if (action === "edit-tags") openTagEditor(ids[0]);
     else if (action === "play-next") playNext(ids);
     else if (action === "queue-add") addToQueue(ids);
     else if (action === "favorite") {
@@ -2709,6 +3291,21 @@ function bindEvents() {
     if (event.target === ui.els.confirmDialog) closeConfirmDialog({ restoreFocus: true });
   });
   ui.els.btnResetOrder.addEventListener("click", resetTrackOrder);
+
+  // Tag editor dialog
+  ui.els.btnTagCover.addEventListener("click", () => void pickTagCover());
+  ui.els.btnTagCancel.addEventListener("click", () => closeTagDialog({ restoreFocus: true }));
+  ui.els.btnTagSave.addEventListener("click", () => void saveTagDialog());
+  ui.els.tagDialog.addEventListener("pointerdown", (event) => {
+    if (event.target === ui.els.tagDialog) closeTagDialog({ restoreFocus: true });
+  });
+  ui.els.tagDialog.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    if (event.target instanceof HTMLInputElement) {
+      event.preventDefault();
+      void saveTagDialog();
+    }
+  });
 
   // Statistics dialog
   ui.els.btnStatsClose.addEventListener("click", closeStats);
@@ -2784,29 +3381,16 @@ function bindEvents() {
     setSettingsOpen(false);
   });
 
-  // Audio element
-  audio.addEventListener("loadedmetadata", onLoadedMetadata);
-  audio.addEventListener("durationchange", onDurationChange);
-  audio.addEventListener("timeupdate", onTimeUpdate);
-  audio.addEventListener("play", onPlay);
-  audio.addEventListener("pause", onPause);
-  audio.addEventListener("ended", () => {
-    flushHistoryProgress();
-    void finalizeHistorySession(true);
-    if (sleepTimer?.mode === "end") {
-      clearSleepTimer();
-      finishPlaylist();
-      ui.showToast("Таймер сна: воспроизведение остановлено", "info");
-      return;
-    }
-    if (sleepTimer?.fading) {
-      clearSleepTimer();
-      finishPlaylist();
-      return;
-    }
-    void nextTrack({ auto: true });
-  });
-  audio.addEventListener("error", onAudioError);
+  // Audio elements (both decks; handlers ignore events from the idle deck)
+  for (const el of [ui.els.audio, ui.els.audioB]) {
+    el.addEventListener("loadedmetadata", onLoadedMetadata);
+    el.addEventListener("durationchange", onDurationChange);
+    el.addEventListener("timeupdate", onTimeUpdate);
+    el.addEventListener("play", onPlay);
+    el.addEventListener("pause", onPause);
+    el.addEventListener("ended", onEnded);
+    el.addEventListener("error", onAudioError);
+  }
 
   // Global in-window shortcuts
   window.addEventListener("keydown", onGlobalKeydown);
@@ -2843,9 +3427,11 @@ async function init() {
   ui.updateProgress(0, 0);
   ui.setSettingsOpen(false);
   ui.setQueueOpen(false);
+  ui.setLyricsOpen(false);
   ui.setStatsOpen(false);
   ui.setDropOverlayVisible(false);
   ui.updateSleepUI({ mode: "off", label: "Таймер выключен", active: false });
+  ui.updateCrossfadeUI(0);
   ui.renderQueue([]);
   ui.setLibraryActionsVisible({ current: false, exportable: false });
   ui.updateSelectionUI({ count: 0 });
@@ -2966,6 +3552,7 @@ async function init() {
     : 400;
   state.config.autoRefresh = state.config.autoRefresh !== false;
   state.config.normalizeVolume = Boolean(state.config.normalizeVolume);
+  state.config.crossfadeSec = clamp(Math.round(Number(state.config.crossfadeSec) || 0), 0, 12);
   state.config.sortField = SORT_FIELDS.includes(state.config.sortField)
     ? state.config.sortField
     : null;
@@ -3004,6 +3591,7 @@ async function init() {
   ui.updatePinUI(state.config.alwaysOnTop);
   ui.updateAutoRefreshUI(state.config.autoRefresh);
   ui.updateNormalizeUI(state.config.normalizeVolume);
+  ui.updateCrossfadeUI(state.config.crossfadeSec);
   ui.updateExplorerUI(false);
   ui.updateAutostartUI(false);
   void syncAutostartFromOS();

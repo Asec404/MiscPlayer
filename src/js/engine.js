@@ -1,14 +1,25 @@
-// Web Audio engine.
+// Web Audio engine with two playback decks (A and B) for crossfading.
 //
 // Signal chain (built lazily on the first playback gesture):
 //
-//   <audio> → MediaElementSource → BiquadFilter(60Hz lowshelf)
-//           → BiquadFilter(230Hz peaking) → BiquadFilter(910Hz peaking)
-//           → BiquadFilter(3.6kHz peaking) → BiquadFilter(14kHz highshelf)
-//           → AnalyserNode → GainNode → destination
+//   <audio id="audio">  → MediaElementSource → fade GainNode ─┐
+//                                                             ├→ mixer GainNode
+//   <audio id="audioB"> → MediaElementSource → fade GainNode ─┘
+//     → BiquadFilter(60Hz lowshelf) → BiquadFilter(230Hz peaking)
+//     → BiquadFilter(910Hz peaking) → BiquadFilter(3.6kHz peaking)
+//     → BiquadFilter(14kHz highshelf) → AnalyserNode → master GainNode
+//     → destination
 //
-// The <audio> element itself stays at volume 1 once the graph exists: volume
-// and mute are applied on the GainNode with a short smoothing ramp.
+// Only one deck is active at a time. The other one stays silent (fade gain 0)
+// until a crossfade starts: the incoming deck's fade gain ramps 0→1 while the
+// outgoing deck's gain ramps 1→0 over the configured duration, after which the
+// outgoing deck is paused and unloaded.
+//
+// Once the graph exists the <audio> elements stay at volume 1: volume, mute
+// and ReplayGain normalisation live on the master GainNode with a short
+// smoothing ramp; per-deck fade gains handle crossfades. Without Web Audio the
+// elements themselves carry the master volume and crossfades fall back to an
+// instant switch.
 
 export const EQ_MIN_DB = -12;
 export const EQ_MAX_DB = 12;
@@ -32,12 +43,18 @@ export const EQ_PRESETS = {
 };
 
 export class AudioEngine {
-  constructor(audio) {
-    this.audio = audio;
-    this.audio.volume = 1;
+  constructor(audioA, audioB) {
+    this.decks = [
+      { el: audioA, name: "A", source: null, fadeGain: null },
+      { el: audioB, name: "B", source: null, fadeGain: null },
+    ];
+    for (const deck of this.decks) deck.el.volume = 1;
+
+    /** Index of the deck that owns the current track (0 = A, 1 = B). */
+    this.active = 0;
 
     this.ctx = null;
-    this.source = null;
+    this.mixer = null;
     this.filters = [];
     this.analyser = null;
     this.gain = null;
@@ -48,12 +65,37 @@ export class AudioEngine {
     /** Linear volume multiplier from ReplayGain (1 = no normalisation). */
     this.normalization = 1;
     this.bandValues = [0, 0, 0, 0, 0];
+
+    /** True from the moment a crossfade is prepared until the old deck stops. */
+    this.crossfading = false;
+    this.crossfadeTimer = 0;
+  }
+
+  get activeDeck() {
+    return this.decks[this.active];
+  }
+
+  get inactiveDeck() {
+    return this.decks[1 - this.active];
+  }
+
+  get activeAudio() {
+    return this.decks[this.active].el;
+  }
+
+  get inactiveAudio() {
+    return this.decks[1 - this.active].el;
+  }
+
+  /** Master gain target (volume × sleep fade × ReplayGain, 0 when muted). */
+  masterTarget() {
+    return this.muted ? 0 : this.volume * this.normalization;
   }
 
   /**
    * Create the Web Audio graph exactly once. Safe to call repeatedly.
    * Throws if Web Audio itself is unavailable (callers fall back to the
-   * plain <audio> element).
+   * plain <audio> elements).
    */
   ensureGraph() {
     if (this.ctx) return;
@@ -64,9 +106,20 @@ export class AudioEngine {
       if (!Ctor) throw new Error("Web Audio API недоступен");
       ctx = new Ctor();
 
-      const source = ctx.createMediaElementSource(this.audio);
+      const mixer = ctx.createGain();
+      mixer.gain.value = 1;
 
-      let node = source;
+      for (const deck of this.decks) {
+        const source = ctx.createMediaElementSource(deck.el);
+        const fadeGain = ctx.createGain();
+        fadeGain.gain.value = deck === this.activeDeck ? 1 : 0;
+        source.connect(fadeGain);
+        fadeGain.connect(mixer);
+        deck.source = source;
+        deck.fadeGain = fadeGain;
+      }
+
+      let node = mixer;
       const filters = EQ_BANDS.map((band, index) => {
         const filter = ctx.createBiquadFilter();
         filter.type = band.type;
@@ -84,19 +137,19 @@ export class AudioEngine {
       node.connect(analyser);
 
       const gain = ctx.createGain();
-      gain.gain.value = this.muted ? 0 : this.volume * this.normalization;
+      gain.gain.value = this.masterTarget();
       analyser.connect(gain);
       gain.connect(ctx.destination);
 
       this.ctx = ctx;
-      this.source = source;
+      this.mixer = mixer;
       this.filters = filters;
       this.analyser = analyser;
       this.gain = gain;
       this.freqData = new Uint8Array(analyser.frequencyBinCount);
 
-      // Volume is now handled by the GainNode, not by the media element.
-      this.audio.volume = 1;
+      // Volume is now handled by the GainNodes, not by the media elements.
+      for (const deck of this.decks) deck.el.volume = 1;
     } catch (err) {
       if (ctx) {
         try {
@@ -106,11 +159,15 @@ export class AudioEngine {
         }
       }
       this.ctx = null;
-      this.source = null;
+      this.mixer = null;
       this.filters = [];
       this.analyser = null;
       this.gain = null;
       this.freqData = null;
+      for (const deck of this.decks) {
+        deck.source = null;
+        deck.fadeGain = null;
+      }
       throw err;
     }
   }
@@ -137,17 +194,34 @@ export class AudioEngine {
     return ok;
   }
 
-  /** Push the current volume/mute/normalisation state to the GainNode (or element fallback). */
+  /** Push volume/mute/normalisation to the master GainNode (or element fallback). */
   applyGain() {
-    const target = this.muted ? 0 : this.volume * this.normalization;
+    const target = this.masterTarget();
     if (this.gain && this.ctx) {
       const now = this.ctx.currentTime;
       this.gain.gain.cancelScheduledValues(now);
       this.gain.gain.setTargetAtTime(target, now, 0.018);
-      this.audio.volume = 1;
+      for (const deck of this.decks) deck.el.volume = 1;
+      if (!this.crossfading) {
+        for (const deck of this.decks) {
+          if (!deck.fadeGain) continue;
+          const value = deck === this.activeDeck ? 1 : 0;
+          deck.fadeGain.gain.cancelScheduledValues(now);
+          deck.fadeGain.gain.setTargetAtTime(value, now, 0.01);
+        }
+      }
     } else {
-      // Graph not built yet (or failed): keep the element as the gain stage.
-      this.audio.volume = target;
+      // Graph not built yet (or failed): the elements are the gain stage.
+      for (const deck of this.decks) {
+        let value = 0;
+        if (this.crossfading) {
+          // Pending crossfade without Web Audio: keep the outgoing deck audible.
+          value = deck === this.activeDeck ? 0 : target;
+        } else {
+          value = deck === this.activeDeck ? target : 0;
+        }
+        deck.el.volume = value;
+      }
     }
   }
 
@@ -201,5 +275,189 @@ export class AudioEngine {
     if (!this.analyser || !this.freqData) return null;
     this.analyser.getByteFrequencyData(this.freqData);
     return this.freqData;
+  }
+
+  /* ------------------------------------------------------------------------
+     Dual-deck helpers (crossfade)
+     ------------------------------------------------------------------------ */
+
+  /**
+   * Prepare the silent deck for an incoming crossfade and make it active.
+   * The outgoing deck keeps playing at full gain until `startCrossfade` ramps
+   * it down. The returned element still has fade gain 0.
+   */
+  activateInactive() {
+    this.cancelCrossfade();
+    const outgoing = this.activeDeck;
+    this.active = 1 - this.active;
+    const incoming = this.activeDeck;
+    // Mark the transition as pending so applyGain() leaves the fade gains alone.
+    this.crossfading = true;
+
+    if (this.ctx && incoming.fadeGain && outgoing.fadeGain) {
+      const now = this.ctx.currentTime;
+      incoming.fadeGain.gain.cancelScheduledValues(now);
+      incoming.fadeGain.gain.setValueAtTime(0, now);
+      outgoing.fadeGain.gain.cancelScheduledValues(now);
+      outgoing.fadeGain.gain.setValueAtTime(1, now);
+      for (const deck of this.decks) deck.el.volume = 1;
+    } else {
+      const target = this.masterTarget();
+      for (const deck of this.decks) {
+        deck.el.volume = deck === incoming ? 0 : target;
+      }
+    }
+    return incoming.el;
+  }
+
+  /**
+   * Ramp the incoming (active) deck 0→1 and the outgoing deck 1→0 over
+   * `seconds`, then stop and unload the outgoing deck. Without Web Audio the
+   * switch happens immediately.
+   */
+  startCrossfade(seconds) {
+    const duration = Math.max(0.1, Number(seconds) || 0);
+    const incoming = this.activeDeck;
+    const outgoing = this.inactiveDeck;
+
+    if (!this.ctx || !incoming.fadeGain || !outgoing.fadeGain) {
+      this.crossfading = false;
+      this.stopDeck(outgoing);
+      this.applyGain();
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const end = now + duration;
+    const inGain = incoming.fadeGain.gain;
+    const outGain = outgoing.fadeGain.gain;
+    inGain.cancelScheduledValues(now);
+    inGain.setValueAtTime(0, now);
+    inGain.linearRampToValueAtTime(1, end);
+    outGain.cancelScheduledValues(now);
+    outGain.setValueAtTime(1, now);
+    outGain.linearRampToValueAtTime(0, end);
+    for (const deck of this.decks) deck.el.volume = 1;
+
+    this.crossfading = true;
+    window.clearTimeout(this.crossfadeTimer);
+    this.crossfadeTimer = window.setTimeout(
+      () => this.finishCrossfade(),
+      Math.round(duration * 1000) + 60,
+    );
+  }
+
+  /** Complete a running crossfade: the old deck is silenced and unloaded. */
+  finishCrossfade() {
+    window.clearTimeout(this.crossfadeTimer);
+    this.crossfadeTimer = 0;
+    if (!this.crossfading) return;
+    this.crossfading = false;
+
+    const incoming = this.activeDeck;
+    const outgoing = this.inactiveDeck;
+    if (this.ctx && incoming.fadeGain && outgoing.fadeGain) {
+      const now = this.ctx.currentTime;
+      incoming.fadeGain.gain.cancelScheduledValues(now);
+      incoming.fadeGain.gain.setValueAtTime(1, now);
+      outgoing.fadeGain.gain.cancelScheduledValues(now);
+      outgoing.fadeGain.gain.setValueAtTime(0, now);
+    }
+    this.stopDeck(outgoing);
+    if (!this.ctx) this.applyGain();
+  }
+
+  /**
+   * Abort a running/pending crossfade: the incoming (active) deck jumps to
+   * full gain and the outgoing deck is stopped right away.
+   */
+  cancelCrossfade() {
+    if (!this.crossfading) return;
+    this.crossfading = false;
+    window.clearTimeout(this.crossfadeTimer);
+    this.crossfadeTimer = 0;
+
+    const incoming = this.activeDeck;
+    const outgoing = this.inactiveDeck;
+    if (this.ctx && incoming.fadeGain && outgoing.fadeGain) {
+      const now = this.ctx.currentTime;
+      incoming.fadeGain.gain.cancelScheduledValues(now);
+      incoming.fadeGain.gain.setValueAtTime(1, now);
+      outgoing.fadeGain.gain.cancelScheduledValues(now);
+      outgoing.fadeGain.gain.setValueAtTime(0, now);
+    }
+    this.stopDeck(outgoing);
+    if (!this.ctx) this.applyGain();
+  }
+
+  /** Pause and unload one deck (clears its source so file handles are freed). */
+  stopDeck(deck) {
+    const el = deck.el;
+    try {
+      el.pause();
+    } catch {
+      /* ignore */
+    }
+    el.removeAttribute("src");
+    el.dataset.trackId = "";
+    try {
+      el.load();
+    } catch {
+      /* ignore */
+    }
+    if (this.ctx && deck.fadeGain) {
+      const now = this.ctx.currentTime;
+      deck.fadeGain.gain.cancelScheduledValues(now);
+      deck.fadeGain.gain.setValueAtTime(deck === this.activeDeck ? 1 : 0, now);
+    } else {
+      el.volume = deck === this.activeDeck ? this.masterTarget() : 0;
+    }
+  }
+
+  /** Stop and unload both decks (used when the library / playback resets). */
+  stopAll() {
+    this.crossfading = false;
+    window.clearTimeout(this.crossfadeTimer);
+    this.crossfadeTimer = 0;
+    for (const deck of this.decks) {
+      this.stopDeck(deck);
+    }
+    if (this.ctx && !this.crossfading) {
+      const now = this.ctx.currentTime;
+      for (const deck of this.decks) {
+        if (!deck.fadeGain) continue;
+        deck.fadeGain.gain.cancelScheduledValues(now);
+        deck.fadeGain.gain.setValueAtTime(deck === this.activeDeck ? 1 : 0, now);
+      }
+    }
+  }
+
+  /**
+   * Pause and unload every deck currently holding `trackId` (a track id is
+   * the absolute file path). Used before deleting or rewriting a file so
+   * Windows does not keep it locked. Returns true when a deck was released.
+   */
+  releaseTrack(trackId) {
+    if (!trackId) return false;
+    let released = false;
+    for (const deck of this.decks) {
+      if (deck.el.dataset.trackId !== trackId) continue;
+      const el = deck.el;
+      try {
+        el.pause();
+      } catch {
+        /* ignore */
+      }
+      el.removeAttribute("src");
+      el.dataset.trackId = "";
+      try {
+        el.load();
+      } catch {
+        /* ignore */
+      }
+      released = true;
+    }
+    if (released && !this.ctx) this.applyGain();
+    return released;
   }
 }

@@ -101,9 +101,24 @@ export const api = {
   /** Remove all recorded listening sessions. */
   clearHistory: () => invoke("clear_history"),
 
+  /** Fetch synced/plain lyrics (local .lrc → cache → LRCLIB). */
+  getLyrics: (trackId, title, artist, album, duration, force = false) =>
+    invoke("get_lyrics", { trackId, title, artist, album, duration, force }),
+
+  /** Rewrite tags/cover of an audio file and return the re-read track. */
+  updateTrackTags: (path, title, artist, album, coverPath = null) =>
+    invoke("update_track_tags", { path, title, artist, album, coverPath }),
+
+  /** Read a picked cover image as a data URI for the tag-editor preview. */
+  previewCover: (path) => invoke("preview_cover", { path }),
+
   /** Native save-file dialog → absolute path or null on cancel. */
   saveFileDialog: (options) =>
     isTauri ? tauri.dialog.save(options) : Promise.resolve(null),
+
+  /** Native open-file dialog → selected path(s) or null on cancel. */
+  openFileDialog: (options) =>
+    isTauri ? tauri.dialog.open(options) : Promise.resolve(null),
 
   /** Listen for native file/folder drops onto the window. Returns an unlisten fn. */
   onDragDropEvent: (handler) => {

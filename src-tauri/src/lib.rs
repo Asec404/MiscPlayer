@@ -17,6 +17,7 @@ mod commands;
 mod config;
 mod history;
 mod library_watch;
+mod lyrics;
 mod media;
 mod metadata;
 mod models;
@@ -85,6 +86,9 @@ pub fn run() {
             commands::history_start,
             commands::history_finish,
             commands::clear_history,
+            commands::get_lyrics,
+            commands::update_track_tags,
+            commands::preview_cover,
         ])
         .setup(move |app| {
             let handle = app.handle();

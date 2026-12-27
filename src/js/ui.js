@@ -31,6 +31,8 @@ export const els = {
   updateStatus: $("updateStatus"),
   sleepOptions: $("sleepOptions"),
   sleepStatus: $("sleepStatus"),
+  crossfadeSlider: $("crossfadeSlider"),
+  crossfadeValue: $("crossfadeValue"),
 
   topbar: $("topbar"),
   btnFolder: $("btnFolder"),
@@ -70,6 +72,12 @@ export const els = {
   queueList: $("queueList"),
   btnQueueClear: $("btnQueueClear"),
   btnQueueClose: $("btnQueueClose"),
+
+  btnLyrics: $("btnLyrics"),
+  lyricsPanel: $("lyricsPanel"),
+  lyricsBody: $("lyricsBody"),
+  lyricsSubtitle: $("lyricsSubtitle"),
+  btnLyricsClose: $("btnLyricsClose"),
 
   statsOverlay: $("statsOverlay"),
   statsPanel: $("statsPanel"),
@@ -112,6 +120,7 @@ export const els = {
 
   toastStack: $("toastStack"),
   audio: $("audio"),
+  audioB: $("audioB"),
 
   trackMenu: $("trackMenu"),
   trackMenuFavLabel: $("trackMenuFavLabel"),
@@ -122,6 +131,18 @@ export const els = {
   confirmPath: $("confirmPath"),
   btnConfirmCancel: $("btnConfirmCancel"),
   btnConfirmOk: $("btnConfirmOk"),
+
+  tagDialog: $("tagDialog"),
+  tagDialogFile: $("tagDialogFile"),
+  tagCoverPreview: $("tagCoverPreview"),
+  tagCoverHint: $("tagCoverHint"),
+  tagTitle: $("tagTitle"),
+  tagArtist: $("tagArtist"),
+  tagAlbum: $("tagAlbum"),
+  tagFormNote: $("tagFormNote"),
+  btnTagCover: $("btnTagCover"),
+  btnTagCancel: $("btnTagCancel"),
+  btnTagSave: $("btnTagSave"),
 };
 
 /* --------------------------------------------------------------------------
@@ -589,6 +610,81 @@ export function setQueueOpen(open) {
 }
 
 /* --------------------------------------------------------------------------
+   Lyrics panel
+   -------------------------------------------------------------------------- */
+
+export function setLyricsOpen(open) {
+  els.lyricsPanel.hidden = !open;
+  els.btnLyrics.classList.toggle("is-active", Boolean(open));
+  els.btnLyrics.setAttribute("aria-pressed", String(Boolean(open)));
+}
+
+export function updateLyricsSubtitle(text) {
+  els.lyricsSubtitle.textContent = text || "";
+}
+
+let activeLyricIndex = -1;
+
+export function resetLyricsActive() {
+  activeLyricIndex = -1;
+}
+
+export function renderLyricsLoading(title, text) {
+  activeLyricIndex = -1;
+  els.lyricsBody.scrollTop = 0;
+  els.lyricsBody.innerHTML = `<div class="lyrics-state">
+    <span class="lyrics-state__icon is-spinning">${icon("refresh")}</span>
+    <div class="lyrics-state__title">${escapeHtml(title)}</div>
+    <div class="lyrics-state__text">${escapeHtml(text)}</div>
+  </div>`;
+}
+
+export function renderLyricsState({ title, text, retryLabel = "" }) {
+  activeLyricIndex = -1;
+  els.lyricsBody.scrollTop = 0;
+  const retry = retryLabel
+    ? `<button class="btn btn--ghost btn--sm" type="button" data-lyrics-retry>${icon("refresh")}<span>${escapeHtml(retryLabel)}</span></button>`
+    : "";
+  els.lyricsBody.innerHTML = `<div class="lyrics-state">
+    <span class="lyrics-state__icon">${icon("lyrics")}</span>
+    <div class="lyrics-state__title">${escapeHtml(title)}</div>
+    <div class="lyrics-state__text">${escapeHtml(text)}</div>
+    ${retry}
+  </div>`;
+}
+
+export function renderLyricsSynced(lines) {
+  activeLyricIndex = -1;
+  els.lyricsBody.scrollTop = 0;
+  els.lyricsBody.innerHTML = `<div class="lyrics-lines">${lines
+    .map(
+      (line, index) =>
+        `<button class="lyrics-line" type="button" data-lyrics-index="${index}" data-lyrics-time="${line.time.toFixed(3)}">${escapeHtml(line.text)}</button>`,
+    )
+    .join("")}</div>`;
+}
+
+export function renderLyricsPlain(text) {
+  activeLyricIndex = -1;
+  els.lyricsBody.scrollTop = 0;
+  els.lyricsBody.innerHTML = `<div class="lyrics-plain">${escapeHtml(text)}</div>`;
+}
+
+/** Highlight the current synced line and smoothly centre it in the panel. */
+export function setLyricsActiveLine(index, { scroll = true } = {}) {
+  if (index === activeLyricIndex) return;
+  activeLyricIndex = index;
+  const lines = els.lyricsBody.querySelectorAll(".lyrics-line");
+  lines.forEach((line, i) => {
+    line.classList.toggle("is-active", i === index);
+    line.classList.toggle("is-past", index >= 0 && i < index);
+  });
+  if (scroll && index >= 0 && lines[index]) {
+    lines[index].scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+}
+
+/* --------------------------------------------------------------------------
    Statistics dialog
    -------------------------------------------------------------------------- */
 
@@ -629,6 +725,16 @@ export function updateSleepUI({ mode, label, active }) {
   els.sleepStatus.textContent = label;
   els.btnSettings.classList.toggle("has-timer", Boolean(active));
   els.btnSettings.title = active ? `Настройки · Таймер сна: ${label}` : "Настройки";
+}
+
+/** Reflect the crossfade duration (0..12 seconds, 0 = off) in Settings. */
+export function updateCrossfadeUI(seconds) {
+  const value = clamp(Math.round(Number(seconds) || 0), 0, 12);
+  const label = value === 0 ? "Выкл" : `${value} с`;
+  setSlider(els.crossfadeSlider, value / 12, label);
+  els.crossfadeSlider.setAttribute("aria-valuenow", String(value));
+  els.crossfadeSlider.setAttribute("aria-valuetext", label);
+  els.crossfadeValue.textContent = label;
 }
 
 export function updateFullscreenUI(fullscreen) {
@@ -714,9 +820,11 @@ export function focusedTrackMenuItemIndex() {
  * `allFavorite` swaps the favourite label/icon and `deleteCount` sets the
  * delete label.
  */
-export function prepareTrackMenu({ canReveal = true, allFavorite = false, deleteCount = 1 } = {}) {
+export function prepareTrackMenu({ canReveal = true, canEdit = true, allFavorite = false, deleteCount = 1 } = {}) {
   const reveal = els.trackMenu.querySelector('[data-track-action="reveal"]');
   if (reveal) reveal.hidden = !canReveal;
+  const edit = els.trackMenu.querySelector('[data-track-action="edit-tags"]');
+  if (edit) edit.hidden = !canEdit;
   els.trackMenuFavLabel.textContent = allFavorite ? "Убрать из избранного" : "В избранное";
   const favIcon = els.trackMenu.querySelector('[data-track-action="favorite"] [data-icon]');
   if (favIcon) favIcon.innerHTML = icon(allFavorite ? "heart" : "heartOutline");
@@ -754,6 +862,66 @@ export function setConfirmBusy(busy) {
   els.btnConfirmCancel.disabled = busy;
   els.btnConfirmOk.disabled = busy;
   els.btnConfirmOk.textContent = busy ? confirmBusyText : confirmLabelText;
+}
+
+/* --------------------------------------------------------------------------
+   Tag editor dialog
+   -------------------------------------------------------------------------- */
+
+const TAG_COVER_FALLBACK = `<span class="cover-fallback">${icon("note")}</span>`;
+
+export function openTagDialog({ fileName = "", title = "", artist = "", album = "", cover = null }) {
+  els.tagDialogFile.textContent = fileName || "";
+  els.tagTitle.value = title || "";
+  els.tagArtist.value = artist || "";
+  els.tagAlbum.value = album || "";
+  setTagCoverPreview(cover, "Текущая обложка");
+  setTagNote("");
+  setTagBusy(false);
+  els.tagDialog.hidden = false;
+  els.tagTitle.focus();
+  els.tagTitle.select();
+}
+
+export function closeTagDialog() {
+  els.tagDialog.hidden = true;
+  setTagBusy(false);
+  setTagNote("");
+}
+
+/** Show an image (data URI / asset URL) in the cover preview, or the fallback icon. */
+export function setTagCoverPreview(src, hint = "") {
+  els.tagCoverPreview.innerHTML = src
+    ? `<img src="${escapeHtml(src)}" alt="" draggable="false" />`
+    : TAG_COVER_FALLBACK;
+  const img = els.tagCoverPreview.querySelector("img");
+  if (img) {
+    img.addEventListener(
+      "error",
+      () => {
+        els.tagCoverPreview.innerHTML = TAG_COVER_FALLBACK;
+      },
+      { once: true },
+    );
+  }
+  if (hint != null) els.tagCoverHint.textContent = hint;
+}
+
+export function setTagNote(text, type = "info") {
+  els.tagFormNote.hidden = !text;
+  els.tagFormNote.textContent = text || "";
+  els.tagFormNote.classList.toggle("is-error", type === "error");
+}
+
+export function setTagBusy(busy) {
+  const value = Boolean(busy);
+  els.tagTitle.disabled = value;
+  els.tagArtist.disabled = value;
+  els.tagAlbum.disabled = value;
+  els.btnTagCover.disabled = value;
+  els.btnTagCancel.disabled = value;
+  els.btnTagSave.disabled = value;
+  els.btnTagSave.textContent = value ? "Сохранение…" : "Сохранить";
 }
 
 /* --------------------------------------------------------------------------

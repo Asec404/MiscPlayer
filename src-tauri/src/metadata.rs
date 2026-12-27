@@ -29,7 +29,7 @@ use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ureq::config::Config;
-use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
 use crate::models::Track;
@@ -266,6 +266,18 @@ pub fn enrich_tracks(tracks: &mut [Track], cache_dir: &Path) {
 Cache helpers
 -------------------------------------------------------------------------- */
 
+/// Drop the cached enrichment for `track_id`.
+///
+/// Called after the user edited the tags/cover manually so the next scan does
+/// not reuse a stale Deezer result (and does not override manual values).
+pub fn invalidate_cached_track(cache_dir: &Path, track_id: &str) {
+    let cache_path = cache_dir.join(CACHE_FILE);
+    let mut cache = load_cache(&cache_path);
+    if cache.remove(track_id).is_some() {
+        save_cache(&cache_path, &cache);
+    }
+}
+
 fn load_cache(path: &Path) -> HashMap<String, CacheEntry> {
     fs::read_to_string(path)
         .ok()
@@ -348,6 +360,7 @@ fn build_agent() -> Agent {
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
         .timeout_global(Some(REQUEST_TIMEOUT))
