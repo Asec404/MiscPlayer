@@ -11,6 +11,7 @@
 //! - `commands`     — `#[tauri::command]` handlers invoked from the frontend
 //! - `shortcuts`    — global media keys via `tauri-plugin-global-shortcut`
 //! - `tray`         — system tray icon + context menu
+//! - `tray_popup`   — hover mini-player popup above the tray icon
 //! - `main.rs`      — thin binary entry point
 
 mod commands;
@@ -24,6 +25,7 @@ mod models;
 mod scanner;
 mod shortcuts;
 mod tray;
+mod tray_popup;
 
 use config::{load_config, AppState};
 use history::HistoryState;
@@ -44,11 +46,7 @@ pub fn run() {
                 if let Some(target) = commands::extract_target_arg(&args) {
                     let _ = app.emit("open-target", target);
                 }
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
+                tray::show_window(app);
             },
         ))
         .plugin(tauri_plugin_autostart::init(
@@ -89,6 +87,12 @@ pub fn run() {
             commands::get_lyrics,
             commands::update_track_tags,
             commands::preview_cover,
+            tray_popup::get_tray_state,
+            tray_popup::update_tray_state,
+            tray_popup::tray_popup_action,
+            tray_popup::tray_popup_set_hold,
+            tray_popup::tray_popup_seek,
+            tray_popup::tray_popup_set_volume,
         ])
         .setup(move |app| {
             let handle = app.handle();
@@ -114,6 +118,10 @@ pub fn run() {
 
             let media_state = media::create(handle);
             app.manage(media_state);
+
+            let popup_state = tray_popup::create(handle);
+            app.manage(popup_state);
+            tray_popup::spawn_watcher(handle.clone());
 
             shortcuts::register(handle);
             tray::create(handle)?;

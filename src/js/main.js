@@ -99,6 +99,7 @@ let lyrics = {
   source: "",
   lines: [],
   activeIndex: -1,
+  dots: "none", // "none" | "intro" | index of the line followed by a long pause
   requestId: 0,
 };
 let tagEditingId = null;
@@ -118,6 +119,8 @@ let suppressRowClickUntil = 0;
 let historySession = null;
 let boundsSaveTimer = 0;
 let configLoaded = false;
+let lastTrayTrackId = null;
+let lastTrayCover = null;
 
 /* ==========================================================================
    Config persistence
@@ -511,6 +514,7 @@ function setVolume(volume, { persist = true, unmute = true } = {}) {
   engine.setVolume(next * state.sleepFade);
   engine.setMuted(state.config.muted);
   ui.updateVolumeUI(next, state.config.muted);
+  syncTrayState();
   if (persist) saveConfigSoon();
 }
 
@@ -524,6 +528,7 @@ function toggleMute() {
   engine.setVolume(state.config.volume * state.sleepFade);
   engine.setMuted(state.config.muted);
   ui.updateVolumeUI(state.config.volume, state.config.muted);
+  syncTrayState();
   saveConfigSoon();
 }
 
@@ -557,6 +562,7 @@ function setAccent(accent) {
   state.config.accent = accent;
   ui.updateAccentUI(accent);
   visualizer.setAccent(accent);
+  syncTrayState();
   saveConfigSoon();
 }
 
@@ -654,6 +660,7 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
   if (!same) ui.updateProgress(pendingSeek ?? 0, effectiveDuration());
   ui.revealCurrent(track.id);
   syncMediaMetadata(track);
+  syncTrayState();
   if (!same) resetLyricsForTrack(track);
   if (!autoplay) syncMediaPlayback();
 
@@ -676,6 +683,7 @@ function seekTo(seconds, { persist = true } = {}) {
   if (!state.seeking) {
     ui.updateProgress(target, effectiveDuration());
     syncMediaPlayback();
+    syncTrayState();
   }
   if (persist) saveConfigSoon();
 }
@@ -756,6 +764,7 @@ function finishPlaylist() {
   ui.updateProgress(0, effectiveDuration());
   visualizer.setPlaying(false);
   syncMediaPlayback();
+  syncTrayState();
   saveConfigSoon();
 }
 
@@ -878,6 +887,7 @@ async function startCrossfadeTo(nextIndex, fadeSeconds) {
   syncLibraryActionButtons();
   syncMediaMetadata(nextTrackObj);
   syncMediaPlayback();
+  syncTrayState();
   saveConfigSoon();
   resetLyricsForTrack(nextTrackObj);
 
@@ -978,11 +988,32 @@ function setQueueOpen(open) {
 const LRC_TIME_GLOBAL = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 const LRC_TIME_STRIP = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 const LRC_WORD_TIME = /<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g;
+/** Gap (seconds) between two lines that starts a new verse/block. */
+const LYRICS_BREAK_GAP = 3.5;
+/** Minimum instrumental intro (seconds before the first line) for pause dots. */
+const LYRICS_INTRO_DOTS_MIN = 3.5;
+/** Gap (seconds) between lines long enough for the pause dots. */
+const LYRICS_PAUSE_DOTS_MIN = 4.5;
+/** Seconds after a line starts before the pause dots appear in a long gap. */
+const LYRICS_PAUSE_DOTS_DELAY = 2.5;
 
-/** Parse LRC text into sorted `{ time, text }` lines (supports multiple tags per line). */
+/**
+ * Parse LRC text into sorted `{ time, text }` lines (supports multiple tags per
+ * line). Besides `time` and `text` every line gets:
+ *  - `gapAfter` — seconds until the next line (`null` for the last line);
+ *  - `breakAfter` — the next line starts a new block (a blank / text-less
+ *    line in the source or a gap longer than `LYRICS_BREAK_GAP`);
+ *  - `pauseDots` — the gap is longer than `LYRICS_PAUSE_DOTS_MIN`, so the
+ *    instrumental dots can appear in it.
+ */
 function parseLrc(text) {
   const lines = [];
+  let blankBefore = false;
   for (const rawLine of String(text || "").split(/\r?\n/)) {
+    if (rawLine.trim() === "") {
+      blankBefore = true;
+      continue;
+    }
     const stamps = [];
     LRC_TIME_GLOBAL.lastIndex = 0;
     let match;
@@ -997,10 +1028,26 @@ function parseLrc(text) {
       .replace(LRC_TIME_STRIP, "")
       .replace(LRC_WORD_TIME, "")
       .trim();
-    if (!content) continue;
-    for (const time of stamps) lines.push({ time, text: content });
+    if (!content) {
+      // A timestamped line without text marks an explicit instrumental break.
+      blankBefore = true;
+      continue;
+    }
+    stamps.forEach((time, stampIndex) => {
+      lines.push({ time, text: content, blankBefore: blankBefore && stampIndex === 0 });
+    });
+    blankBefore = false;
   }
   lines.sort((a, b) => a.time - b.time);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const next = lines[i + 1] || null;
+    const gap = next ? next.time - line.time : null;
+    line.gapAfter = gap;
+    line.pauseDots = gap != null && gap > LYRICS_PAUSE_DOTS_MIN;
+    line.breakAfter = Boolean(next) && (Boolean(next.blankBefore) || gap > LYRICS_BREAK_GAP);
+    delete line.blankBefore;
+  }
   return lines;
 }
 
@@ -1030,6 +1077,7 @@ function setLyricsOpen(open) {
     lyrics.status = "none";
     lyrics.lines = [];
     lyrics.activeIndex = -1;
+    lyrics.dots = "none";
     ui.updateLyricsSubtitle("");
     ui.renderLyricsState({
       title: "Трек не выбран",
@@ -1058,6 +1106,7 @@ async function loadLyrics({ track = currentTrack(), force = false } = {}) {
   lyrics.source = "";
   lyrics.lines = [];
   lyrics.activeIndex = -1;
+  lyrics.dots = "none";
   ui.updateLyricsSubtitle("");
   ui.resetLyricsActive();
   ui.renderLyricsLoading(
@@ -1088,6 +1137,7 @@ async function loadLyrics({ track = currentTrack(), force = false } = {}) {
     lyrics.source = "";
     lyrics.lines = [];
     lyrics.activeIndex = -1;
+    lyrics.dots = "none";
     ui.updateLyricsSubtitle("Ошибка поиска");
     ui.renderLyricsState({
       title: "Не удалось загрузить текст",
@@ -1107,8 +1157,9 @@ async function loadLyrics({ track = currentTrack(), force = false } = {}) {
     lyrics.source = source;
     lyrics.lines = lines;
     lyrics.activeIndex = -1;
+    lyrics.dots = "none";
     ui.updateLyricsSubtitle(lyricsSourceLabel(source, true));
-    ui.renderLyricsSynced(lines);
+    ui.renderLyricsSynced(lines, { introDots: lines[0].time > LYRICS_INTRO_DOTS_MIN });
     syncLyricsToTime();
     return;
   }
@@ -1118,6 +1169,7 @@ async function loadLyrics({ track = currentTrack(), force = false } = {}) {
     lyrics.source = source;
     lyrics.lines = [];
     lyrics.activeIndex = -1;
+    lyrics.dots = "none";
     ui.updateLyricsSubtitle(lyricsSourceLabel(source, false));
     ui.renderLyricsPlain(plainText.trim());
     return;
@@ -1127,6 +1179,7 @@ async function loadLyrics({ track = currentTrack(), force = false } = {}) {
   lyrics.source = source;
   lyrics.lines = [];
   lyrics.activeIndex = -1;
+  lyrics.dots = "none";
   ui.updateLyricsSubtitle("Текст не найден");
   ui.renderLyricsState({
     title: "Текст не найден",
@@ -1143,6 +1196,7 @@ function resetLyricsForTrack(track) {
   lyrics.source = "";
   lyrics.lines = [];
   lyrics.activeIndex = -1;
+  lyrics.dots = "none";
   ui.resetLyricsActive();
   if (!lyricsOpen) return;
   if (track) {
@@ -1156,18 +1210,33 @@ function resetLyricsForTrack(track) {
   });
 }
 
-/** Highlight the line that matches the active deck's current position. */
+/**
+ * Highlight the line that matches the active deck's current position and
+ * decide whether the instrumental pause dots should be shown: in a long intro
+ * before the first line, or in a long gap between two lines once the current
+ * line has sounded out.
+ */
 function syncLyricsToTime() {
   if (!lyricsOpen || lyrics.status !== "synced" || lyrics.lines.length === 0) return;
   const position = (audio.currentTime || 0) + 0.2;
+  const lines = lyrics.lines;
   let index = -1;
-  for (let i = 0; i < lyrics.lines.length; i++) {
-    if (lyrics.lines[i].time <= position) index = i;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].time <= position) index = i;
     else break;
   }
-  if (index === lyrics.activeIndex) return;
+  let dots = "none";
+  if (index < 0) {
+    if (lines[0].time > LYRICS_INTRO_DOTS_MIN && position < lines[0].time) dots = "intro";
+  } else if (index < lines.length - 1) {
+    const line = lines[index];
+    if (line.pauseDots && position - line.time > LYRICS_PAUSE_DOTS_DELAY) dots = index;
+  }
+  const lineChanged = index !== lyrics.activeIndex;
+  if (!lineChanged && dots === lyrics.dots) return;
   lyrics.activeIndex = index;
-  ui.setLyricsActiveLine(index);
+  lyrics.dots = dots;
+  ui.setLyricsActiveLine(index, { dots, scroll: lineChanged });
 }
 
 function retryLyrics() {
@@ -1188,6 +1257,48 @@ function updateTrayTooltipFor(track) {
   api.updateTrayTooltip(text).catch((err) => {
     console.warn("update_tray_tooltip failed", err);
   });
+}
+
+/* ==========================================================================
+   Tray hover mini-player snapshot
+   ========================================================================== */
+
+/**
+ * Push the current playback state to the backend so the tray hover popup can
+ * show it. The cover (a large data URI) is only attached when the track or the
+ * cover actually changes; routine updates carry just the lightweight fields.
+ */
+function syncTrayState() {
+  if (!isTauri) return;
+  const track = currentTrack();
+  const trackId = track?.id || "";
+  const cover = track ? track.cover || null : null;
+  const coverChanged = trackId !== lastTrayTrackId || cover !== lastTrayCover;
+  lastTrayTrackId = trackId;
+  lastTrayCover = cover;
+  const position = track
+    ? state.seeking
+      ? state.seekPreview
+      : audio.currentTime || state.config.position || 0
+    : 0;
+  api
+    .updateTrayState({
+      trackId,
+      hasTrack: Boolean(track),
+      title: track?.title || "",
+      artist: track?.artist || "",
+      cover: coverChanged ? cover : null,
+      coverChanged,
+      duration: effectiveDuration(),
+      position,
+      isPlaying: state.isPlaying,
+      volume: state.config.volume,
+      muted: state.config.muted,
+      accent: state.config.accent,
+    })
+    .catch((err) => {
+      console.warn("update_tray_state failed", err);
+    });
 }
 
 /* ==========================================================================
@@ -1298,6 +1409,7 @@ function onLoadedMetadata(event) {
     ui.updateProgress(audio.currentTime || 0, duration);
   }
   if (currentTrack() && lastMediaDuration <= 0) syncMediaMetadata(currentTrack());
+  syncTrayState();
 }
 
 function onDurationChange(event) {
@@ -1319,6 +1431,7 @@ function onTimeUpdate(event) {
   state.config.position = position;
   ui.updateProgress(position, effectiveDuration());
   syncLyricsToTime();
+  syncTrayState();
   maybeStartCrossfade();
 
   const now = Date.now();
@@ -1337,6 +1450,7 @@ function onPlay(event) {
   ui.syncPlayingState(currentId(), true);
   visualizer.setPlaying(true);
   syncMediaPlayback();
+  syncTrayState();
   saveConfigSoon();
 }
 
@@ -1352,6 +1466,7 @@ function onPause(event) {
     saveConfigSoon();
   }
   syncMediaPlayback();
+  syncTrayState();
 }
 
 function onAudioError(event) {
@@ -1409,6 +1524,7 @@ function resetPlaybackState({ clearSaved = true } = {}) {
   visualizer.setPlaying(false);
   syncMediaMetadata(null);
   syncMediaPlayback();
+  syncTrayState();
 
   if (clearSaved) {
     state.config.lastTrack = null;
@@ -2323,6 +2439,9 @@ async function handlePlayerAction(action) {
       break;
     case "prev":
       await prevTrack();
+      break;
+    case "mute":
+      toggleMute();
       break;
     case "quit":
       await quitApplication();
@@ -3449,6 +3568,13 @@ async function init() {
     ["media-seek", (seconds) => seekTo(Number(seconds) || 0)],
     ["media-seek-by", (delta) => seekBy(Number(delta) || 0)],
     [
+      "tray-volume",
+      (volume) => {
+        const next = Number(volume);
+        if (Number.isFinite(next)) setVolume(clamp(next, 0, 1));
+      },
+    ],
+    [
       "autostart-changed",
       (enabled) => {
         ui.updateAutostartUI(Boolean(enabled));
@@ -3623,6 +3749,7 @@ async function init() {
     ui.updateCompactUI(false);
   }
   configLoaded = true;
+  syncTrayState();
 
   // 4. Restore the music library and last played track
   const folder = state.config.musicFolder;

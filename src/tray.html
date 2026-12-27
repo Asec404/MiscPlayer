@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ru" data-accent="emerald">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>MiscPlayer</title>
+    <link rel="stylesheet" href="css/base.css" />
+    <link rel="stylesheet" href="css/components.css" />
+    <link rel="stylesheet" href="css/tray.css" />
+  </head>
+  <body class="tray-body">
+    <main class="tray-card" id="trayCard">
+      <div class="tray-head">
+        <div class="tray-cover" id="trayCover">
+          <span class="tray-cover__fallback" data-icon="note"></span>
+        </div>
+        <div class="tray-meta">
+          <div class="tray-title" id="trayTitle">Ничего не играет</div>
+          <div class="tray-artist" id="trayArtist">MiscPlayer</div>
+        </div>
+        <button class="tray-open" id="btnTrayOpen" type="button" title="Открыть плеер" aria-label="Открыть плеер">
+          <span data-icon="external"></span>
+        </button>
+      </div>
+
+      <div class="tray-progress">
+        <span class="tray-time" id="trayTimeCurrent">0:00</span>
+        <div
+          class="slider tray-progress__slider"
+          id="trayProgress"
+          tabindex="0"
+          role="slider"
+          aria-label="Позиция воспроизведения"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <div class="slider__track"><div class="slider__fill"></div></div>
+          <div class="slider__thumb"></div>
+        </div>
+        <span class="tray-time" id="trayTimeTotal">0:00</span>
+      </div>
+
+      <div class="tray-controls">
+        <div class="tray-transport">
+          <button class="tray-btn" id="btnTrayPrev" type="button" title="Предыдущий трек" aria-label="Предыдущий трек">
+            <span data-icon="prev"></span>
+          </button>
+          <button class="tray-play" id="btnTrayPlay" type="button" title="Воспроизвести" aria-label="Воспроизвести">
+            <span data-icon="play"></span>
+          </button>
+          <button class="tray-btn" id="btnTrayNext" type="button" title="Следующий трек" aria-label="Следующий трек">
+            <span data-icon="next"></span>
+          </button>
+        </div>
+
+        <div class="tray-volume" id="trayVolume">
+          <button class="tray-btn tray-btn--sm" id="btnTrayMute" type="button" title="Выключить звук" aria-label="Выключить звук" aria-pressed="false">
+            <span data-icon="volume"></span>
+          </button>
+          <div
+            class="slider tray-volume__slider"
+            id="trayVolumeSlider"
+            tabindex="0"
+            role="slider"
+            aria-label="Громкость"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="80"
+          >
+            <div class="slider__track"><div class="slider__fill"></div></div>
+            <div class="slider__thumb"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <script type="module" src="js/tray.js"></script>
+  </body>
+</html>

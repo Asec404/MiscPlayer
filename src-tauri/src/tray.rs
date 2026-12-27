@@ -1,13 +1,17 @@
 //! System tray icon and its context menu.
 //!
 //! Left click on the tray icon (and the "Показать плеер" menu item) shows,
-//! unminimizes and focuses the main window. The context menu can play/pause,
-//! switch tracks, toggle autostart-to-tray, show the window and quit the app.
+//! unminimizes and focuses the main window. Hovering the icon while the main
+//! window is hidden in the tray and music is playing pops up the mini player
+//! (see `tray_popup`). The context menu can play/pause, switch tracks, toggle
+//! autostart-to-tray, show the window and quit the app.
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
+
+use crate::tray_popup;
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
@@ -81,13 +85,30 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_window(tray.app_handle());
+            let app = tray.app_handle();
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick { .. } => {
+                    show_window(app);
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    // The context menu is about to open: hide the hover popup.
+                    tray_popup::hide(app);
+                }
+                TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => {
+                    tray_popup::on_tray_hover(app, &rect);
+                }
+                TrayIconEvent::Leave { .. } => {
+                    tray_popup::on_tray_leave(app);
+                }
+                _ => {}
             }
         });
 
@@ -99,7 +120,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show_window(app: &AppHandle) {
+pub(crate) fn show_window(app: &AppHandle) {
+    tray_popup::hide(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();

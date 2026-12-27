@@ -594,17 +594,14 @@ Tray tooltip
 /// `None` (or an empty string) resets it to the plain application name.
 #[tauri::command]
 pub fn update_tray_tooltip(app: AppHandle, text: Option<String>) -> Result<(), String> {
-    let Some(tray) = app.tray_by_id("miscplayer-tray") else {
-        return Ok(());
-    };
     let tooltip = match text.as_deref().map(str::trim) {
         Some(value) if !value.is_empty() => format!("MiscPlayer — {value}"),
         _ => "MiscPlayer".to_string(),
     };
     // Windows truncates tray tooltips at 127 characters (including the NUL).
     let limited: String = tooltip.chars().take(120).collect();
-    tray.set_tooltip(Some(limited))
-        .map_err(|err| format!("Не удалось обновить подсказку трея: {err}"))
+    crate::tray_popup::update_tooltip(&app, limited);
+    Ok(())
 }
 
 /* --------------------------------------------------------------------------

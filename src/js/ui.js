@@ -624,9 +624,11 @@ export function updateLyricsSubtitle(text) {
 }
 
 let activeLyricIndex = -1;
+let activeLyricDots = "none";
 
 export function resetLyricsActive() {
   activeLyricIndex = -1;
+  activeLyricDots = "none";
 }
 
 export function renderLyricsLoading(title, text) {
@@ -653,33 +655,63 @@ export function renderLyricsState({ title, text, retryLabel = "" }) {
   </div>`;
 }
 
-export function renderLyricsSynced(lines) {
+/**
+ * Render synced lyrics. `lines` items carry `time`, `text`, `breakAfter` (start
+ * a new verse block) and `pauseDots` (long gap after the line); `introDots`
+ * reserves the indicator slot before the first line for a long intro. Pause
+ * dots are always in the layout (so appearing/disappearing never shifts the
+ * scroll position) and are only toggled visible by `setLyricsActiveLine`.
+ */
+export function renderLyricsSynced(lines, { introDots = false } = {}) {
   activeLyricIndex = -1;
+  activeLyricDots = "none";
   els.lyricsBody.scrollTop = 0;
-  els.lyricsBody.innerHTML = `<div class="lyrics-lines">${lines
-    .map(
-      (line, index) =>
-        `<button class="lyrics-line" type="button" data-lyrics-index="${index}" data-lyrics-time="${line.time.toFixed(3)}">${escapeHtml(line.text)}</button>`,
-    )
-    .join("")}</div>`;
+  const dotsMarkup = (attrs) =>
+    `<div class="lyrics-dots" ${attrs} aria-hidden="true"><span></span><span></span><span></span></div>`;
+  const parts = [];
+  if (introDots && lines.length > 0) parts.push(dotsMarkup('data-lyrics-dots="intro"'));
+  lines.forEach((line, index) => {
+    const classes = ["lyrics-line"];
+    if (line.breakAfter) classes.push("is-break");
+    parts.push(
+      `<button class="${classes.join(" ")}" type="button" data-lyrics-index="${index}" data-lyrics-time="${line.time.toFixed(3)}">${escapeHtml(line.text)}</button>`,
+    );
+    if (line.pauseDots && index < lines.length - 1) {
+      parts.push(dotsMarkup(`data-lyrics-dots-after="${index}"`));
+    }
+  });
+  els.lyricsBody.innerHTML = `<div class="lyrics-lines">${parts.join("")}</div>`;
 }
 
 export function renderLyricsPlain(text) {
   activeLyricIndex = -1;
+  activeLyricDots = "none";
   els.lyricsBody.scrollTop = 0;
   els.lyricsBody.innerHTML = `<div class="lyrics-plain">${escapeHtml(text)}</div>`;
 }
 
-/** Highlight the current synced line and smoothly centre it in the panel. */
-export function setLyricsActiveLine(index, { scroll = true } = {}) {
-  if (index === activeLyricIndex) return;
+/**
+ * Highlight the current synced line, show the instrumental pause dots (`dots`
+ * is "none", "intro" or the index of the line followed by a long pause) and
+ * smoothly centre the line in the panel when the active line changes.
+ */
+export function setLyricsActiveLine(index, { scroll = true, dots = "none" } = {}) {
+  const lineChanged = index !== activeLyricIndex;
+  if (!lineChanged && dots === activeLyricDots) return;
   activeLyricIndex = index;
+  activeLyricDots = dots;
   const lines = els.lyricsBody.querySelectorAll(".lyrics-line");
   lines.forEach((line, i) => {
     line.classList.toggle("is-active", i === index);
     line.classList.toggle("is-past", index >= 0 && i < index);
   });
-  if (scroll && index >= 0 && lines[index]) {
+  els.lyricsBody.querySelectorAll(".lyrics-dots").forEach((el) => {
+    const isIntro = el.dataset.lyricsDots === "intro";
+    const after = el.dataset.lyricsDotsAfter != null ? Number(el.dataset.lyricsDotsAfter) : null;
+    const visible = dots === "intro" ? isIntro : !isIntro && after === dots;
+    el.classList.toggle("is-visible", visible);
+  });
+  if (scroll && lineChanged && index >= 0 && lines[index]) {
     lines[index].scrollIntoView({ block: "center", behavior: "smooth" });
   }
 }

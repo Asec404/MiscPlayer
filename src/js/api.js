@@ -67,6 +67,24 @@ export const api = {
   /** Update the tray tooltip with the current track (null resets it). */
   updateTrayTooltip: (text) => invoke("update_tray_tooltip", { text }),
 
+  /** Push the current playback snapshot to the tray hover mini-player. */
+  updateTrayState: (state) => invoke("update_tray_state", { state }),
+
+  /** Latest tray mini-player snapshot (used when the popup opens). */
+  getTrayState: () => invoke("get_tray_state"),
+
+  /** Keep the popup open while a slider drag is in progress. */
+  trayHold: (held) => invoke("tray_popup_set_hold", { held }),
+
+  /** Send a tray mini-player action: "toggle" | "next" | "prev" | "mute" | "show". */
+  trayAction: (action) => invoke("tray_popup_action", { action }),
+
+  /** Seek from the tray mini-player (seconds). */
+  traySeek: (position) => invoke("tray_popup_seek", { position }),
+
+  /** Set output volume (0..1) from the tray mini-player. */
+  traySetVolume: (volume) => invoke("tray_popup_set_volume", { volume }),
+
   /** Write tracks as an extended M3U8 playlist. */
   exportM3u: (path, tracks) => invoke("export_m3u", { path, tracks }),
 
