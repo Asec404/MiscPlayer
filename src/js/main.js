@@ -28,10 +28,16 @@ const DEFAULT_CONFIG = {
   shuffle: false,
   alwaysOnTop: false,
   compact: false,
+  compactWidth: 400,
+  autoRefresh: true,
 };
 
 const REPEAT_ORDER = ["off", "all", "one"];
 const ACCENTS = ["emerald", "violet", "amber", "ice"];
+const COMPACT_MIN_WIDTH = 360;
+const COMPACT_MAX_WIDTH = 720;
+const SLEEP_FADE_MS = 4000;
+const SLEEP_MODES = ["off", "15", "30", "60", "end"];
 
 const state = {
   config: { ...DEFAULT_CONFIG, eqBands: [...DEFAULT_CONFIG.eqBands], trackOrder: [] },
@@ -49,6 +55,7 @@ const state = {
   folder: null,
   skipped: 0,
   loading: false,
+  sleepFade: 1,
 };
 
 const audio = ui.els.audio;
@@ -60,6 +67,11 @@ let duration = 0; // duration of the loaded track, seconds
 let pendingSeek = null; // position (seconds) to apply on `loadedmetadata`
 let shuffleBag = [];
 let lastPeriodicSave = 0;
+let lastMediaDuration = 0;
+let applyingCompact = false;
+let settingsOpen = false;
+let sleepTimer = null;
+let autoRefreshRetry = 0;
 
 /* ==========================================================================
    Config persistence
@@ -124,6 +136,44 @@ function currentId() {
 
 function effectiveDuration() {
   return Number.isFinite(duration) && duration > 0 ? duration : 0;
+}
+
+/* ==========================================================================
+   OS media overlay (Windows SMTC)
+   ========================================================================== */
+
+/** Publish the current track's metadata (or a neutral "stopped" entry). */
+function syncMediaMetadata(track) {
+  if (!isTauri) return;
+  const metadata = track
+    ? {
+        title: track.title || "Без названия",
+        artist: track.artist || "",
+        album: track.album || "",
+        cover: track.cover || null,
+        duration: effectiveDuration(),
+      }
+    : { title: "MiscPlayer", artist: "", album: "", cover: null, duration: 0 };
+  lastMediaDuration = metadata.duration;
+  api.updateMediaMetadata(metadata).catch((err) => {
+    console.warn("update_media_metadata failed", err);
+  });
+}
+
+/** Publish play/pause/stop state and the current timeline position. */
+function syncMediaPlayback() {
+  if (!isTauri) return;
+  const track = currentTrack();
+  let status = "stopped";
+  if (track) status = state.isPlaying ? "playing" : "paused";
+  const position = track
+    ? state.seeking
+      ? state.seekPreview
+      : audio.currentTime || state.config.position || 0
+    : 0;
+  api.updateMediaPlayback(status, position).catch((err) => {
+    console.warn("update_media_playback failed", err);
+  });
 }
 
 /* ==========================================================================
@@ -293,7 +343,7 @@ function setVolume(volume, { persist = true, unmute = true } = {}) {
   const next = clamp(Number.isFinite(volume) ? volume : 0, 0, 1);
   state.config.volume = next;
   if (unmute && next > 0) state.config.muted = false;
-  engine.setVolume(next);
+  engine.setVolume(next * state.sleepFade);
   engine.setMuted(state.config.muted);
   ui.updateVolumeUI(next, state.config.muted);
   if (persist) saveConfigSoon();
@@ -306,7 +356,7 @@ function changeVolume(delta) {
 function toggleMute() {
   state.config.muted = !state.config.muted;
   if (!state.config.muted && state.config.volume === 0) state.config.volume = 0.5;
-  engine.setVolume(state.config.volume);
+  engine.setVolume(state.config.volume * state.sleepFade);
   engine.setMuted(state.config.muted);
   ui.updateVolumeUI(state.config.volume, state.config.muted);
   saveConfigSoon();
@@ -423,6 +473,8 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
   ui.syncPlayingState(track.id, state.isPlaying);
   if (!same) ui.updateProgress(pendingSeek ?? 0, effectiveDuration());
   ui.revealCurrent(track.id);
+  syncMediaMetadata(track);
+  if (!autoplay) syncMediaPlayback();
 
   if (autoplay) await play();
 }
@@ -440,7 +492,10 @@ function seekTo(seconds, { persist = true } = {}) {
     }
   }
   state.config.position = target;
-  if (!state.seeking) ui.updateProgress(target, effectiveDuration());
+  if (!state.seeking) {
+    ui.updateProgress(target, effectiveDuration());
+    syncMediaPlayback();
+  }
   if (persist) saveConfigSoon();
 }
 
@@ -500,6 +555,7 @@ function finishPlaylist() {
   ui.syncPlayingState(currentId(), false);
   ui.updateProgress(0, effectiveDuration());
   visualizer.setPlaying(false);
+  syncMediaPlayback();
   saveConfigSoon();
 }
 
@@ -578,6 +634,7 @@ function onLoadedMetadata() {
   } else if (!state.seeking) {
     ui.updateProgress(audio.currentTime || 0, duration);
   }
+  if (currentTrack() && lastMediaDuration <= 0) syncMediaMetadata(currentTrack());
 }
 
 function onDurationChange() {
@@ -596,6 +653,7 @@ function onTimeUpdate() {
   const now = Date.now();
   if (state.isPlaying && now - lastPeriodicSave > 5000) {
     lastPeriodicSave = now;
+    syncMediaPlayback();
     saveConfigSoon();
   }
 }
@@ -605,6 +663,7 @@ function onPlay() {
   ui.updatePlayButtons(true);
   ui.syncPlayingState(currentId(), true);
   visualizer.setPlaying(true);
+  syncMediaPlayback();
   saveConfigSoon();
 }
 
@@ -617,6 +676,7 @@ function onPause() {
     state.config.position = audio.currentTime || 0;
     saveConfigSoon();
   }
+  syncMediaPlayback();
 }
 
 function onAudioError() {
@@ -654,6 +714,8 @@ function resetPlaybackState({ clearSaved = true } = {}) {
   ui.syncPlayingState(null, false);
   ui.updateProgress(0, 0);
   visualizer.setPlaying(false);
+  syncMediaMetadata(null);
+  syncMediaPlayback();
 
   if (clearSaved) {
     state.config.lastTrack = null;
@@ -743,11 +805,11 @@ async function selectFolder() {
   }
 }
 
-async function refreshLibrary() {
+async function refreshLibrary({ auto = false } = {}) {
   if (state.loading) return;
   const folder = state.config.musicFolder;
   if (!folder) {
-    await selectFolder();
+    if (!auto) await selectFolder();
     return;
   }
 
@@ -755,10 +817,67 @@ async function refreshLibrary() {
   try {
     const result = await api.scanFolder(folder);
     applyScanResult(result, { preservePlayback: true, restoreSession: false });
-    ui.showToast(`Библиотека обновлена: ${tracksLabel(result.tracks.length)}`, "success");
+    if (auto) {
+      ui.showToast(`Библиотека обновлена автоматически: ${tracksLabel(result.tracks.length)}`, "info");
+    } else {
+      ui.showToast(`Библиотека обновлена: ${tracksLabel(result.tracks.length)}`, "success");
+    }
   } catch (err) {
     console.error("scan_folder failed", err);
-    ui.showToast(`Не удалось обновить библиотеку: ${errorText(err)}`, "error");
+    if (!auto) ui.showToast(`Не удалось обновить библиотеку: ${errorText(err)}`, "error");
+  } finally {
+    setLoading(false);
+  }
+}
+
+const scheduleAutoRefresh = debounce(() => {
+  void handleLibraryChanged();
+}, 1200);
+
+async function handleLibraryChanged() {
+  if (!state.config.autoRefresh || !state.config.musicFolder) return;
+  if (state.loading) {
+    window.clearTimeout(autoRefreshRetry);
+    autoRefreshRetry = window.setTimeout(() => void handleLibraryChanged(), 1500);
+    return;
+  }
+  await refreshLibrary({ auto: true });
+}
+
+/**
+ * Open a folder or an audio file passed on the command line, from a second
+ * launch or via the "open-target" event. A file starts playing immediately.
+ */
+async function openTargetFromPath(path) {
+  if (!isTauri || !path) return;
+  if (state.loading) {
+    window.setTimeout(() => void openTargetFromPath(path), 800);
+    return;
+  }
+
+  setLoading(true);
+  try {
+    const result = await api.openTarget(path);
+    const sameFolder = state.folder === result.folder;
+    applyScanResult(result, {
+      preservePlayback: sameFolder && Boolean(currentId()),
+      restoreSession: false,
+    });
+
+    const targetId = result.targetTrackId;
+    if (targetId && state.trackIndex.has(targetId)) {
+      await loadTrack(state.trackIndex.get(targetId), { autoplay: true, startAt: 0 });
+    } else if (result.tracks.length === 0) {
+      ui.showToast("В выбранной папке не найдено поддерживаемых аудиофайлов", "info");
+    } else if (result.skipped > 0) {
+      ui.showToast(
+        `Загружено: ${tracksLabel(result.tracks.length)}. Пропущено файлов: ${result.skipped}`,
+        "info",
+      );
+    }
+  } catch (err) {
+    console.error("open_target failed", err);
+    ui.showToast(`Не удалось открыть: ${errorText(err)}`, "error");
   } finally {
     setLoading(false);
   }
@@ -846,19 +965,54 @@ async function toggleMaximize() {
 }
 
 async function applyCompact(compact) {
+  if (applyingCompact) return;
+  applyingCompact = true;
   try {
-    // Fullscreen and the 400x124 mini player are mutually exclusive.
+    // Fullscreen and the compact mini player are mutually exclusive.
     if (compact && state.isFullscreen) await setFullscreen(false);
-    await api.setCompactMode(compact);
-    state.config.compact = compact;
-    if (compact) setEqOpen(false);
-    ui.updateCompactUI(compact);
+    if (compact) setSettingsOpen(false);
+    const updated = await api.setCompactMode(compact);
+    state.config.compact = Boolean(updated?.compact ?? compact);
+    const width = Number(updated?.compactWidth);
+    if (Number.isFinite(width)) {
+      state.config.compactWidth = clamp(Math.round(width), COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH);
+    }
+    if (state.config.compact) setEqOpen(false);
+    ui.updateCompactUI(state.config.compact);
     saveConfigSoon();
     void syncMaximizeUI();
     // The canvas becomes visible again after leaving compact mode.
     window.setTimeout(() => visualizer.refresh(), 80);
   } catch (err) {
     ui.showToast(`Не удалось переключить мини-режим: ${errorText(err)}`, "error");
+  } finally {
+    window.setTimeout(() => {
+      applyingCompact = false;
+    }, 300);
+  }
+}
+
+/**
+ * Remember the mini player's width while the user drags its left/right edge.
+ * The height is locked by the backend (min == max height), so only width
+ * changes are persisted.
+ */
+async function syncCompactWidth() {
+  if (!state.config.compact || applyingCompact) return;
+  const win = api.currentWindow();
+  if (!win) return;
+  try {
+    const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+    const factor = Math.max(Number(scale) || 1, 0.1);
+    const width = Math.round(
+      clamp(Number(size.width) / factor, COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH),
+    );
+    if (width !== state.config.compactWidth) {
+      state.config.compactWidth = width;
+      saveConfigSoon();
+    }
+  } catch (err) {
+    console.warn("compact width sync failed", err);
   }
 }
 
@@ -866,6 +1020,17 @@ async function handlePlayerAction(action) {
   switch (action) {
     case "toggle":
       await togglePlay();
+      break;
+    case "play":
+      if (audio.paused) await play();
+      break;
+    case "pause":
+      if (!audio.paused) audio.pause();
+      break;
+    case "stop":
+      audio.pause();
+      seekTo(0);
+      syncMediaPlayback();
       break;
     case "next":
       await nextTrack();
@@ -879,6 +1044,123 @@ async function handlePlayerAction(action) {
     default:
       break;
   }
+}
+
+/* ==========================================================================
+   Settings panel: autostart, folder watching, sleep timer
+   ========================================================================== */
+
+function setSettingsOpen(open) {
+  if (open && state.config.compact) return;
+  settingsOpen = Boolean(open);
+  if (settingsOpen) setEqOpen(false);
+  ui.setSettingsOpen(settingsOpen);
+  if (settingsOpen) void syncAutostartFromOS();
+}
+
+async function syncAutostartFromOS() {
+  if (!isTauri) return;
+  try {
+    const enabled = await api.getAutostart();
+    ui.updateAutostartUI(Boolean(enabled));
+  } catch (err) {
+    console.warn("get_autostart failed", err);
+  }
+}
+
+async function changeAutostart(enabled) {
+  if (!isTauri) return;
+  try {
+    const actual = Boolean(await api.setAutostart(enabled));
+    ui.updateAutostartUI(actual);
+    ui.showToast(actual ? "Автозапуск в трей включён" : "Автозапуск в трей выключен", "success");
+  } catch (err) {
+    ui.showToast(errorText(err), "error");
+    void syncAutostartFromOS();
+  }
+}
+
+function stopSleepIntervals(timer) {
+  if (timer?.tickId) window.clearInterval(timer.tickId);
+  if (timer?.fadeId) window.clearInterval(timer.fadeId);
+}
+
+function clearSleepTimer() {
+  if (sleepTimer) stopSleepIntervals(sleepTimer);
+  sleepTimer = null;
+  if (state.sleepFade !== 1) {
+    state.sleepFade = 1;
+    engine.setVolume(state.config.volume);
+  }
+  ui.updateSleepUI({ mode: "off", label: "Таймер выключен", active: false });
+}
+
+function startSleepFade(timer) {
+  if (sleepTimer !== timer || timer.fading) return;
+  timer.fading = true;
+  const startedAt = performance.now();
+  timer.fadeId = window.setInterval(() => {
+    if (sleepTimer !== timer) {
+      window.clearInterval(timer.fadeId);
+      return;
+    }
+    const progress = clamp((performance.now() - startedAt) / SLEEP_FADE_MS, 0, 1);
+    state.sleepFade = 1 - progress;
+    engine.setVolume(state.config.volume * state.sleepFade);
+    if (progress >= 1) {
+      window.clearInterval(timer.fadeId);
+      timer.fadeId = 0;
+      audio.pause();
+      clearSleepTimer();
+      ui.showToast("Таймер сна: воспроизведение остановлено", "info");
+    }
+  }, 50);
+}
+
+function armSleepTimer(mode) {
+  if (sleepTimer) stopSleepIntervals(sleepTimer);
+  sleepTimer = null;
+  state.sleepFade = 1;
+  engine.setVolume(state.config.volume);
+
+  if (!SLEEP_MODES.includes(mode) || mode === "off") {
+    ui.updateSleepUI({ mode: "off", label: "Таймер выключен", active: false });
+    return;
+  }
+
+  if (mode === "end") {
+    sleepTimer = { mode, endsAt: 0, tickId: 0, fadeId: 0, fading: false };
+    ui.updateSleepUI({ mode, label: "Остановка после текущего трека", active: true });
+    return;
+  }
+
+  const minutes = Number(mode);
+  const timer = {
+    mode,
+    endsAt: Date.now() + minutes * 60000,
+    tickId: 0,
+    fadeId: 0,
+    fading: false,
+  };
+  sleepTimer = timer;
+
+  const tick = () => {
+    if (sleepTimer !== timer) return;
+    const remaining = timer.endsAt - Date.now();
+    if (remaining <= 0) {
+      if (timer.tickId) window.clearInterval(timer.tickId);
+      timer.tickId = 0;
+      ui.updateSleepUI({ mode, label: "Затухание звука…", active: true });
+      startSleepFade(timer);
+      return;
+    }
+    const totalSeconds = Math.ceil(remaining / 1000);
+    const mm = Math.floor(totalSeconds / 60);
+    const ss = String(totalSeconds % 60).padStart(2, "0");
+    ui.updateSleepUI({ mode, label: `Остановка через ${mm}:${ss}`, active: true });
+  };
+  timer.tickId = window.setInterval(tick, 1000);
+  tick();
 }
 
 /* ==========================================================================
@@ -979,6 +1261,15 @@ function onGlobalKeydown(event) {
     return;
   }
 
+  // Escape closes the settings popover even when a switch has focus.
+  if (event.code === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (settingsOpen) {
+      event.preventDefault();
+      setSettingsOpen(false);
+      return;
+    }
+  }
+
   // Ctrl+F focuses the search field from anywhere (even while typing).
   if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === "KeyF") {
     event.preventDefault();
@@ -1015,7 +1306,8 @@ function onGlobalKeydown(event) {
       if (!event.repeat) toggleMute();
       break;
     case "Escape":
-      if (eqUI?.isOpen) setEqOpen(false);
+      if (settingsOpen) setSettingsOpen(false);
+      else if (eqUI?.isOpen) setEqOpen(false);
       else if (state.isFullscreen) void setFullscreen(false);
       break;
     default:
@@ -1163,6 +1455,23 @@ function bindEvents() {
   // Titlebar
   ui.els.btnCompact.addEventListener("click", () => void applyCompact(!state.config.compact));
   ui.els.btnPin.addEventListener("click", () => void togglePin());
+  ui.els.btnSettings.addEventListener("click", (event) => {
+    event.stopPropagation();
+    setSettingsOpen(!settingsOpen);
+  });
+  ui.els.btnSettingsClose.addEventListener("click", () => setSettingsOpen(false));
+  ui.els.switchAutostart.addEventListener("change", () => {
+    void changeAutostart(ui.els.switchAutostart.checked);
+  });
+  ui.els.switchAutoRefresh.addEventListener("change", () => {
+    state.config.autoRefresh = ui.els.switchAutoRefresh.checked;
+    ui.updateAutoRefreshUI(state.config.autoRefresh);
+    saveConfigSoon();
+  });
+  ui.els.sleepOptions.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-sleep]");
+    if (button) armSleepTimer(button.dataset.sleep);
+  });
   ui.els.btnMinimize.addEventListener("click", () => void hideWindowToTray());
   ui.els.btnMaximize.addEventListener("click", () => void toggleMaximize());
   ui.els.btnClose.addEventListener("click", () => void quitApplication());
@@ -1296,13 +1605,36 @@ function bindEvents() {
     setEqOpen(false);
   });
 
+  // Settings popover closes on outside clicks (the EQ panel is above it, so
+  // opening the EQ panel does not close the settings panel through this path).
+  document.addEventListener("pointerdown", (event) => {
+    if (!settingsOpen) return;
+    if (ui.els.settingsPanel.contains(event.target) || ui.els.btnSettings.contains(event.target)) {
+      return;
+    }
+    setSettingsOpen(false);
+  });
+
   // Audio element
   audio.addEventListener("loadedmetadata", onLoadedMetadata);
   audio.addEventListener("durationchange", onDurationChange);
   audio.addEventListener("timeupdate", onTimeUpdate);
   audio.addEventListener("play", onPlay);
   audio.addEventListener("pause", onPause);
-  audio.addEventListener("ended", () => void nextTrack({ auto: true }));
+  audio.addEventListener("ended", () => {
+    if (sleepTimer?.mode === "end") {
+      clearSleepTimer();
+      finishPlaylist();
+      ui.showToast("Таймер сна: воспроизведение остановлено", "info");
+      return;
+    }
+    if (sleepTimer?.fading) {
+      clearSleepTimer();
+      finishPlaylist();
+      return;
+    }
+    void nextTrack({ auto: true });
+  });
   audio.addEventListener("error", onAudioError);
 
   // Global in-window shortcuts
@@ -1333,14 +1665,41 @@ async function init() {
   ui.updateMaximizeUI(false);
   ui.updateNowPlaying(null);
   ui.updateProgress(0, 0);
+  ui.setSettingsOpen(false);
+  ui.updateSleepUI({ mode: "off", label: "Таймер выключен", active: false });
 
-  // Tray menu actions and global media keys arrive as a single event.
+  // Tray menu actions, global media keys and SMTC events arrive as events.
   try {
     await api.listen("player-action", (action) => {
       void handlePlayerAction(action);
     });
   } catch (err) {
     console.warn("player-action listener failed", err);
+  }
+
+  const extraListeners = [
+    ["media-seek", (seconds) => seekTo(Number(seconds) || 0)],
+    ["media-seek-by", (delta) => seekBy(Number(delta) || 0)],
+    [
+      "autostart-changed",
+      (enabled) => {
+        ui.updateAutostartUI(Boolean(enabled));
+      },
+    ],
+    ["library-changed", () => scheduleAutoRefresh()],
+    [
+      "open-target",
+      (path) => {
+        if (typeof path === "string" && path) void openTargetFromPath(path);
+      },
+    ],
+  ];
+  for (const [event, handler] of extraListeners) {
+    try {
+      await api.listen(event, handler);
+    } catch (err) {
+      console.warn(`${event} listener failed`, err);
+    }
   }
 
   if (!isTauri) {
@@ -1357,6 +1716,7 @@ async function init() {
     try {
       await mainWindow.onResized(() => {
         void syncMaximizeUI();
+        void syncCompactWidth();
       });
     } catch (err) {
       console.warn("onResized listener failed", err);
@@ -1388,6 +1748,11 @@ async function init() {
   state.config.muted = Boolean(state.config.muted);
   state.config.alwaysOnTop = Boolean(state.config.alwaysOnTop);
   state.config.compact = Boolean(state.config.compact);
+  const savedCompactWidth = Number(state.config.compactWidth);
+  state.config.compactWidth = Number.isFinite(savedCompactWidth)
+    ? clamp(Math.round(savedCompactWidth), COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH)
+    : 400;
+  state.config.autoRefresh = state.config.autoRefresh !== false;
   state.config.trackOrder = Array.isArray(state.config.trackOrder)
     ? state.config.trackOrder.filter((id) => typeof id === "string" && id.length > 0)
     : [];
@@ -1406,17 +1771,31 @@ async function init() {
   ui.updateShuffleUI(state.config.shuffle);
   ui.updateRepeatUI(state.config.repeat);
   ui.updatePinUI(state.config.alwaysOnTop);
+  ui.updateAutoRefreshUI(state.config.autoRefresh);
+  ui.updateAutostartUI(false);
+  void syncAutostartFromOS();
   setEqOpen(false);
+  setSettingsOpen(false);
 
   // 3. Restore compact window mode (also resizes the real window)
   if (state.config.compact) {
+    applyingCompact = true;
     try {
-      await api.setCompactMode(true);
-      ui.updateCompactUI(true);
+      const updated = await api.setCompactMode(true);
+      state.config.compact = Boolean(updated?.compact ?? true);
+      const width = Number(updated?.compactWidth);
+      if (Number.isFinite(width)) {
+        state.config.compactWidth = clamp(Math.round(width), COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH);
+      }
+      ui.updateCompactUI(state.config.compact);
     } catch (err) {
       console.error("restore compact mode failed", err);
       state.config.compact = false;
       ui.updateCompactUI(false);
+    } finally {
+      window.setTimeout(() => {
+        applyingCompact = false;
+      }, 300);
     }
   } else {
     ui.updateCompactUI(false);
@@ -1424,41 +1803,49 @@ async function init() {
 
   // 4. Restore the music library and last played track
   const folder = state.config.musicFolder;
-  if (!folder) {
+  if (folder) {
+    setLoading(true);
+    try {
+      const result = await api.scanFolder(folder);
+      applyScanResult(result, { restoreSession: true });
+      if (result.skipped > 0) {
+        ui.showToast(
+          `Не удалось прочитать ${result.skipped} ${pluralRu(result.skipped, "файл", "файла", "файлов")}`,
+          "info",
+        );
+      }
+    } catch (err) {
+      console.error("startup scan failed", err);
+      state.folder = null;
+      state.tracks = [];
+      state.trackIndex = new Map();
+      state.skipped = 0;
+      state.favorites = new Set();
+      state.config.musicFolder = null;
+      state.config.lastTrack = null;
+      state.config.position = 0;
+      state.config.favorites = [];
+      state.config.trackOrder = [];
+      renderLibrary();
+      updateLibraryChrome();
+      saveConfigSoon();
+      ui.showToast(`Не удалось загрузить папку: ${errorText(err)}`, "error");
+    } finally {
+      setLoading(false);
+    }
+  } else {
     renderLibrary();
     updateLibraryChrome();
-    return;
   }
 
-  setLoading(true);
+  // 5. A folder or audio file passed on the command line ("Открыть с помощью")
+  let launchTarget = null;
   try {
-    const result = await api.scanFolder(folder);
-    applyScanResult(result, { restoreSession: true });
-    if (result.skipped > 0) {
-      ui.showToast(
-        `Не удалось прочитать ${result.skipped} ${pluralRu(result.skipped, "файл", "файла", "файлов")}`,
-        "info",
-      );
-    }
+    launchTarget = await api.takeLaunchTarget();
   } catch (err) {
-    console.error("startup scan failed", err);
-    state.folder = null;
-    state.tracks = [];
-    state.trackIndex = new Map();
-    state.skipped = 0;
-    state.favorites = new Set();
-    state.config.musicFolder = null;
-    state.config.lastTrack = null;
-    state.config.position = 0;
-    state.config.favorites = [];
-    state.config.trackOrder = [];
-    renderLibrary();
-    updateLibraryChrome();
-    saveConfigSoon();
-    ui.showToast(`Не удалось загрузить папку: ${errorText(err)}`, "error");
-  } finally {
-    setLoading(false);
+    console.warn("take_launch_target failed", err);
   }
+  if (launchTarget) await openTargetFromPath(launchTarget);
 }
 
 void init();

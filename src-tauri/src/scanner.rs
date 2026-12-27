@@ -14,8 +14,8 @@
 //! name: YouTube download markers ("(youtube)", "_youtube", …) are stripped
 //! and both "Title - Artist" and "Artist - Title" naming styles are handled.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use lofty::file::TaggedFile;
@@ -38,6 +38,12 @@ const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Separators used between artist and title in file names.
 const NAME_SEPARATORS: [&str; 3] = [" - ", " – ", " — "];
+
+/// Base names (lowercase, without extension) checked for a folder cover image,
+/// in priority order.
+const LOCAL_COVER_NAMES: [&str; 6] = ["cover", "folder", "front", "album", "artwork", "thumb"];
+/// Image extensions accepted for folder covers.
+const LOCAL_COVER_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
 
 /// Marker word left in file names by YouTube downloaders ("(youtube)", "_youtube").
 const YOUTUBE_MARKER: &str = "youtube";
@@ -75,6 +81,7 @@ pub fn scan_folder(folder: &Path, cache_dir: Option<&Path>) -> Result<(Vec<Track
 
     let mut scanned = Vec::new();
     let mut skipped = 0usize;
+    let mut local_covers: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     for entry in WalkDir::new(folder)
         .follow_links(false)
@@ -89,7 +96,16 @@ pub fn scan_folder(folder: &Path, cache_dir: Option<&Path>) -> Result<(Vec<Track
             continue;
         }
         match read_track(path) {
-            Ok(item) => scanned.push(item),
+            Ok(mut item) => {
+                // Embedded artwork wins; a cover/folder image next to the audio
+                // files is used before falling back to the online lookup.
+                if item.track.cover.is_none() {
+                    if let Some(dir) = path.parent() {
+                        item.track.cover = local_cover(dir, &mut local_covers);
+                    }
+                }
+                scanned.push(item);
+            }
             Err(err) => {
                 skipped += 1;
                 eprintln!("[scanner] skipping {:?}: {err}", path);
@@ -415,6 +431,74 @@ fn extract_cover(tag: &Tag) -> Option<String> {
     Some(format!("data:{mime};base64,{encoded}"))
 }
 
+/// Look up `cover.jpg` / `folder.png` / `front.*` etc. in `dir` and return it
+/// as a data URI. Results (including misses) are cached per directory so a
+/// folder with many tracks reads the filesystem only once.
+fn local_cover(dir: &Path, cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
+    if let Some(cached) = cache.get(dir) {
+        return cached.clone();
+    }
+
+    let cover = read_local_cover(dir);
+    cache.insert(dir.to_path_buf(), cover.clone());
+    cover
+}
+
+fn read_local_cover(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    // Lowercase file name -> real path, so Cover.JPG / COVER.jpg both match.
+    let mut files: HashMap<String, PathBuf> = HashMap::new();
+    for entry in entries.filter_map(Result::ok) {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        files.entry(name).or_insert_with(|| entry.path());
+    }
+
+    for base in LOCAL_COVER_NAMES {
+        for ext in LOCAL_COVER_EXTENSIONS {
+            let candidate = format!("{base}.{ext}");
+            let Some(path) = files.get(&candidate) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+                continue;
+            }
+            let Some(mime) = image_mime(&bytes) else {
+                continue;
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Some(format!("data:{mime};base64,{encoded}"));
+        }
+    }
+    None
+}
+
+/// Sniff the MIME type of a local cover image from its magic bytes.
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
 /* --------------------------------------------------------------------------
 Unit tests for the file-name heuristics
 -------------------------------------------------------------------------- */
@@ -518,5 +602,45 @@ mod tests {
                 Some("Villian".to_string())
             )
         );
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miscplayer-cover-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_local_folder_cover_and_caches_the_result() {
+        let dir = temp_dir("found");
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
+        std::fs::write(dir.join("Cover.JPG"), jpeg).unwrap();
+
+        let mut cache = HashMap::new();
+        let uri = local_cover(&dir, &mut cache).expect("cover.jpg should be found");
+        assert!(uri.starts_with("data:image/jpeg;base64,"));
+        assert!(cache.contains_key(&dir));
+
+        // A second lookup is served from the cache even after the file is gone.
+        std::fs::remove_file(dir.join("Cover.JPG")).unwrap();
+        assert_eq!(local_cover(&dir, &mut cache).as_deref(), Some(uri.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ignores_non_image_and_missing_folder_covers() {
+        let dir = temp_dir("missing");
+        std::fs::write(dir.join("cover.jpg"), b"not really an image").unwrap();
+        let mut cache = HashMap::new();
+        assert!(local_cover(&dir, &mut cache).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

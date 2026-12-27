@@ -33,8 +33,27 @@ export const api = {
   /** Toggle always-on-top and persist the flag. */
   setAlwaysOnTop: (enabled) => invoke("set_always_on_top", { enabled }),
 
+  /** Whether MiscPlayer launches into the tray at Windows sign-in. */
+  getAutostart: () => invoke("get_autostart"),
+
+  /** Enable/disable autostart-to-tray; resolves to the actual state. */
+  setAutostart: (enabled) => invoke("set_autostart", { enabled }),
+
   /** Hide the main window into the tray. */
   hideToTray: () => invoke("hide_to_tray"),
+
+  /** Folder/file passed on the command line at startup (consumed once). */
+  takeLaunchTarget: () => invoke("take_launch_target"),
+
+  /** Open a folder or audio file as the library / current track. */
+  openTarget: (path) => invoke("open_target", { path }),
+
+  /** Publish the current track to the OS media overlay (SMTC). */
+  updateMediaMetadata: (metadata) => invoke("update_media_metadata", metadata),
+
+  /** Publish playback status ("playing" | "paused" | "stopped") + position. */
+  updateMediaPlayback: (status, position) =>
+    invoke("update_media_playback", { status, position }),
 
   /** Exit the process after the frontend has flushed its config. */
   quitApp: () => invoke("quit_app"),

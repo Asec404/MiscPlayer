@@ -664,6 +664,7 @@
 body.is-compact .topbar,
 body.is-compact .content,
 body.is-compact .eq-panel,
+body.is-compact .settings-panel,
 body.is-compact .toast-stack {
   display: none !important;
 }

@@ -38,3 +38,17 @@ pub struct ScanResult {
     /// Number of supported audio files that could not be parsed and were skipped.
     pub skipped: usize,
 }
+
+/// Result of opening a path passed on the command line ("Открыть с помощью").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenTargetResult {
+    /// Folder that was scanned (the folder itself, or the parent of the file).
+    pub folder: String,
+    /// Tracks sorted by artist, then title.
+    pub tracks: Vec<Track>,
+    /// Number of supported audio files that could not be parsed and were skipped.
+    pub skipped: usize,
+    /// Absolute path of the file to start playing, when a file was opened.
+    pub target_track_id: Option<String>,
+}

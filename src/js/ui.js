@@ -13,9 +13,17 @@ export const els = {
   titlebar: $("titlebar"),
   btnCompact: $("btnCompact"),
   btnPin: $("btnPin"),
+  btnSettings: $("btnSettings"),
   btnMinimize: $("btnMinimize"),
   btnMaximize: $("btnMaximize"),
   btnClose: $("btnClose"),
+
+  settingsPanel: $("settingsPanel"),
+  btnSettingsClose: $("btnSettingsClose"),
+  switchAutostart: $("switchAutostart"),
+  switchAutoRefresh: $("switchAutoRefresh"),
+  sleepOptions: $("sleepOptions"),
+  sleepStatus: $("sleepStatus"),
 
   topbar: $("topbar"),
   btnFolder: $("btnFolder"),
@@ -392,6 +400,34 @@ export function updatePinUI(enabled) {
   els.btnPin.setAttribute("aria-label", els.btnPin.title);
 }
 
+/** Show or hide the settings popover and reflect it on the titlebar pill. */
+export function setSettingsOpen(open) {
+  els.settingsPanel.hidden = !open;
+  els.btnSettings.classList.toggle("is-active", open);
+  els.btnSettings.setAttribute("aria-expanded", String(open));
+}
+
+export function updateAutostartUI(enabled) {
+  els.switchAutostart.checked = Boolean(enabled);
+}
+
+export function updateAutoRefreshUI(enabled) {
+  els.switchAutoRefresh.checked = Boolean(enabled);
+}
+
+/**
+ * Reflect sleep-timer state in the settings panel and on the Settings pill.
+ * `mode` is "off" | "15" | "30" | "60" | "end".
+ */
+export function updateSleepUI({ mode, label, active }) {
+  els.sleepOptions.querySelectorAll("[data-sleep]").forEach((button) => {
+    button.classList.toggle("is-active", button.dataset.sleep === mode);
+  });
+  els.sleepStatus.textContent = label;
+  els.btnSettings.classList.toggle("has-timer", Boolean(active));
+  els.btnSettings.title = active ? `Настройки · Таймер сна: ${label}` : "Настройки";
+}
+
 export function updateFullscreenUI(fullscreen) {
   document.body.classList.toggle("is-fullscreen", fullscreen);
 }
@@ -404,7 +440,7 @@ export function updateCompactUI(compact) {
   if (label) label.textContent = compact ? "Развернуть" : "Мини";
   els.btnCompact.title = compact
     ? "Вернуть обычный вид"
-    : "Мини-плеер (компактное окно 400×124)";
+    : "Мини-плеер (компактное окно, ширина меняется за боковые края)";
   els.btnCompact.setAttribute("aria-label", compact ? "Вернуть обычный вид" : "Мини-плеер");
   els.btnCompact.setAttribute("aria-pressed", String(compact));
 }

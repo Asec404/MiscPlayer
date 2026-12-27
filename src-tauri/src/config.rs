@@ -50,6 +50,10 @@ pub struct AppConfig {
     pub always_on_top: bool,
     /// Compact (mini player) window mode.
     pub compact: bool,
+    /// Width of the compact mini player in logical pixels (360..=720).
+    pub compact_width: f64,
+    /// Automatically rescan the music folder when files are added or removed.
+    pub auto_refresh: bool,
 }
 
 impl Default for AppConfig {
@@ -69,6 +73,8 @@ impl Default for AppConfig {
             shuffle: false,
             always_on_top: false,
             compact: false,
+            compact_width: 400.0,
+            auto_refresh: true,
         }
     }
 }
@@ -115,6 +121,11 @@ impl AppConfig {
         if self.music_folder.as_deref() == Some("") {
             self.music_folder = None;
         }
+        self.compact_width = if self.compact_width.is_finite() {
+            self.compact_width.clamp(360.0, 720.0)
+        } else {
+            400.0
+        };
         self
     }
 }
@@ -125,6 +136,9 @@ pub struct AppState {
     config_path: PathBuf,
     /// Window size (logical px) remembered before entering compact mode.
     pub main_window_size: Mutex<Option<(f64, f64)>>,
+    /// Path passed on the command line (folder or audio file) to open once
+    /// the frontend is ready. Consumed by `take_launch_target`.
+    pending_open: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -133,7 +147,24 @@ impl AppState {
             config: Mutex::new(config.sanitized()),
             config_path,
             main_window_size: Mutex::new(None),
+            pending_open: Mutex::new(None),
         }
+    }
+
+    /// Remember a path from the command line that the frontend should open.
+    pub fn set_pending_open(&self, path: Option<String>) {
+        *self
+            .pending_open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+    }
+
+    /// Take (and clear) the path remembered by [`Self::set_pending_open`].
+    pub fn take_pending_open(&self) -> Option<String> {
+        self.pending_open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Clone of the current config.

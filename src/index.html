@@ -30,13 +30,17 @@
         <!-- App toggles live next to the brand (outside the drag region) so
              they never blend with the native window buttons on the right. -->
         <div class="titlebar__tools" id="titlebarTools">
-          <button class="titlebar__pill" id="btnCompact" type="button" title="Мини-плеер (компактное окно 400×124)" aria-label="Мини-плеер" aria-pressed="false">
+          <button class="titlebar__pill" id="btnCompact" type="button" title="Мини-плеер (компактное окно)" aria-label="Мини-плеер" aria-pressed="false">
             <span class="titlebar__pill-icon" data-icon="compact"></span>
             <span class="titlebar__pill-label">Мини</span>
           </button>
           <button class="titlebar__pill" id="btnPin" type="button" title="Поверх всех окон" aria-label="Поверх всех окон" aria-pressed="false">
             <span class="titlebar__pill-icon" data-icon="pin"></span>
             <span class="titlebar__pill-label">Поверх</span>
+          </button>
+          <button class="titlebar__pill" id="btnSettings" type="button" title="Настройки" aria-label="Настройки" aria-expanded="false" aria-controls="settingsPanel">
+            <span class="titlebar__pill-icon" data-icon="settings"></span>
+            <span class="titlebar__pill-label">Настройки</span>
           </button>
         </div>
         <div class="titlebar__drag" data-tauri-drag-region></div>
@@ -129,6 +133,59 @@
 
         <div class="empty" id="emptyState" hidden></div>
       </main>
+
+      <!-- Settings popover (anchored below the titlebar) -->
+      <aside class="settings-panel" id="settingsPanel" aria-label="Настройки" hidden>
+        <div class="settings-panel__head">
+          <div>
+            <div class="settings-panel__title">Настройки</div>
+            <div class="settings-panel__subtitle">MiscPlayer 0.2.0</div>
+          </div>
+          <button class="icon-btn" id="btnSettingsClose" type="button" title="Закрыть настройки" aria-label="Закрыть настройки">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+
+        <div class="settings-section">
+          <label class="setting" for="switchAutostart">
+            <span class="setting__text">
+              <span class="setting__title">Автозапуск с Windows</span>
+              <span class="setting__desc">Тихо запускаться в трее при входе в систему</span>
+            </span>
+            <span class="switch">
+              <input class="switch__input" id="switchAutostart" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+            </span>
+          </label>
+          <label class="setting" for="switchAutoRefresh">
+            <span class="setting__text">
+              <span class="setting__title">Следить за папкой</span>
+              <span class="setting__desc">Автоматически обновлять библиотеку при изменении файлов</span>
+            </span>
+            <span class="switch">
+              <input class="switch__input" id="switchAutoRefresh" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section__label">Таймер сна</div>
+          <div class="sleep-options" id="sleepOptions" role="group" aria-label="Таймер сна">
+            <button class="eq-preset" type="button" data-sleep="off">Выкл</button>
+            <button class="eq-preset" type="button" data-sleep="15">15 мин</button>
+            <button class="eq-preset" type="button" data-sleep="30">30 мин</button>
+            <button class="eq-preset" type="button" data-sleep="60">60 мин</button>
+            <button class="eq-preset" type="button" data-sleep="end">После трека</button>
+          </div>
+          <div class="settings-hint" id="sleepStatus">Таймер выключен</div>
+        </div>
+
+        <div class="settings-panel__foot">
+          <span>Локальный музыкальный плеер</span>
+          <span>MIT</span>
+        </div>
+      </aside>
 
       <!-- Equalizer popover (anchored above the player bar) -->
       <aside class="eq-panel" id="eqPanel" aria-label="Эквалайзер" hidden>

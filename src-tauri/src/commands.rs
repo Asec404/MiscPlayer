@@ -3,17 +3,23 @@
 //! Command argument names are referenced by the JS layer in `src/js/api.js`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::config::{AppConfig, AppState};
-use crate::models::{ScanResult, Track};
+use crate::media::MediaState;
+use crate::models::{OpenTargetResult, ScanResult, Track};
 use crate::scanner;
 
-/// Inner size of the mini player window (logical pixels).
-const COMPACT_SIZE: (f64, f64) = (400.0, 124.0);
+/// Height of the mini player window (logical pixels). The width is resizable.
+const COMPACT_HEIGHT: f64 = 124.0;
+/// Smallest allowed mini player width (logical pixels).
+const COMPACT_MIN_WIDTH: f64 = 360.0;
+/// Largest allowed mini player width (logical pixels).
+const COMPACT_MAX_WIDTH: f64 = 720.0;
 /// Restored size of the main window when no previous size was remembered.
 const DEFAULT_WINDOW_SIZE: (f64, f64) = (1180.0, 760.0);
 /// Minimum size of the normal (non-compact) window (logical pixels).
@@ -175,7 +181,10 @@ pub async fn select_music_folder(
     }))
 }
 
-/// Switch between the full window and the 400x124 compact mini player.
+/// Switch between the full window and the compact mini player.
+///
+/// The mini player has a fixed height (124 px) and a resizable width between
+/// 360 and 720 logical pixels. The last width is persisted in `compactWidth`.
 #[tauri::command]
 pub fn set_compact_mode(
     app: AppHandle,
@@ -205,20 +214,58 @@ pub fn set_compact_mode(
         // Remember the monitor the mini player is placed on: when the window is
         // expanded again it must stay on that monitor and fit its work area.
         let monitor = current_or_primary_monitor(&window);
+        let (min_width, max_width, target_width) = if let Some(monitor) = monitor.as_ref() {
+            let scale = monitor.scale_factor().max(0.1);
+            let available = (monitor.work_area().size.width as f64 / scale).max(1.0);
+            let max_width = COMPACT_MAX_WIDTH.min(available).max(1.0);
+            let min_width = COMPACT_MIN_WIDTH.min(max_width);
+            let target_width = config.compact_width.clamp(min_width, max_width);
+            (min_width, max_width, target_width)
+        } else {
+            let target_width = config
+                .compact_width
+                .clamp(COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH);
+            (COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH, target_width)
+        };
+
+        // The mini player stays resizable so the user can drag its left/right
+        // edges; min == max height locks the height while allowing width changes.
+        window.set_resizable(true).map_err(|err| err.to_string())?;
         window
-            .set_min_size(Some(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1)))
+            .set_min_size(Some(LogicalSize::new(min_width, COMPACT_HEIGHT)))
             .map_err(|err| err.to_string())?;
         window
-            .set_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1))
+            .set_max_size(Some(LogicalSize::new(max_width, COMPACT_HEIGHT)))
             .map_err(|err| err.to_string())?;
-        window.set_resizable(false).map_err(|err| err.to_string())?;
+        window
+            .set_size(LogicalSize::new(target_width, COMPACT_HEIGHT))
+            .map_err(|err| err.to_string())?;
         if let Some(monitor) = monitor {
             let scale = monitor.scale_factor().max(0.1);
-            let width = (COMPACT_SIZE.0 * scale).round().max(1.0) as u32;
-            let height = (COMPACT_SIZE.1 * scale).round().max(1.0) as u32;
+            let width = (target_width * scale).round().max(1.0) as u32;
+            let height = (COMPACT_HEIGHT * scale).round().max(1.0) as u32;
             clamp_window_to_monitor(&window, &monitor, width, height);
         }
+        state.update(|cfg| {
+            cfg.compact = true;
+            cfg.compact_width = target_width;
+        })
     } else {
+        // Capture the mini player's current width before expanding the window.
+        let compact_width = if config.compact {
+            window.scale_factor().ok().and_then(|scale| {
+                window.inner_size().ok().map(|size| {
+                    (size.width as f64 / scale.max(0.1)).clamp(COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH)
+                })
+            })
+        } else {
+            None
+        };
+
+        // Remove the compact width/height lock before restoring the full window.
+        window
+            .set_max_size(None::<LogicalSize<f64>>)
+            .map_err(|err| err.to_string())?;
         window.set_resizable(true).map_err(|err| err.to_string())?;
         let saved = *state
             .main_window_size
@@ -260,9 +307,14 @@ pub fn set_compact_mode(
                 .set_size(LogicalSize::new(logical_width, logical_height))
                 .map_err(|err| err.to_string())?;
         }
-    }
 
-    state.update(|cfg| cfg.compact = enabled)
+        state.update(|cfg| {
+            cfg.compact = false;
+            if let Some(width) = compact_width {
+                cfg.compact_width = width;
+            }
+        })
+    }
 }
 
 /// Toggle "always on top" for the main window and persist it.
@@ -290,10 +342,167 @@ pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
     window.hide().map_err(|err| err.to_string())
 }
 
+/// Whether MiscPlayer is registered to launch at Windows sign-in.
+#[tauri::command]
+pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|err| format!("Не удалось проверить автозапуск: {err}"))
+}
+
+/// Enable or disable launching MiscPlayer into the tray at Windows sign-in.
+/// Returns the actual state reported by the OS afterwards.
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    result.map_err(|err| {
+        if enabled {
+            format!("Не удалось включить автозапуск: {err}")
+        } else {
+            format!("Не удалось выключить автозапуск: {err}")
+        }
+    })?;
+    manager
+        .is_enabled()
+        .map_err(|err| format!("Не удалось проверить автозапуск: {err}"))
+}
+
+/// Take (and clear) a folder or audio file passed on the command line at
+/// startup. The frontend calls this once during initialization.
+#[tauri::command]
+pub fn take_launch_target(state: State<'_, AppState>) -> Option<String> {
+    state.take_pending_open()
+}
+
+/// Open a folder or an audio file passed via the command line (or a second
+/// launch). A file selects its parent folder as the library and is returned as
+/// `targetTrackId` so the frontend can start playing it.
+#[tauri::command]
+pub async fn open_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<OpenTargetResult, String> {
+    let target = normalize_path(Path::new(&path));
+    if !target.exists() {
+        return Err(format!("Путь не найден: {path}"));
+    }
+
+    let (folder, target_track_id) = if target.is_dir() {
+        (target.clone(), None)
+    } else if target.is_file() {
+        if !scanner::is_supported_audio(&target) {
+            return Err(format!(
+                "Неподдерживаемый формат файла: {}",
+                target.display()
+            ));
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| "У выбранного файла нет папки".to_string())?
+            .to_path_buf();
+        (parent, Some(target.to_string_lossy().to_string()))
+    } else {
+        return Err(format!("Путь не является папкой или файлом: {path}"));
+    };
+
+    app.asset_protocol_scope()
+        .allow_directory(&folder, true)
+        .map_err(|err| {
+            format!(
+                "Не удалось открыть доступ к папке {}: {err}",
+                folder.display()
+            )
+        })?;
+
+    let folder_string = folder.to_string_lossy().to_string();
+    let scan_path = folder.clone();
+    let cache_dir = state.data_dir().to_path_buf();
+    let track_order = state.snapshot().track_order;
+    let (mut tracks, skipped) = tauri::async_runtime::spawn_blocking(move || {
+        scanner::scan_folder(&scan_path, Some(&cache_dir))
+    })
+    .await
+    .map_err(|err| format!("Сканирование было прервано: {err}"))??;
+    apply_track_order(&mut tracks, &track_order);
+
+    state.update(|cfg| cfg.music_folder = Some(folder_string.clone()))?;
+
+    Ok(OpenTargetResult {
+        folder: folder_string,
+        tracks,
+        skipped,
+        target_track_id,
+    })
+}
+
+/// Update the OS media overlay (SMTC) with the current track metadata.
+#[tauri::command]
+pub fn update_media_metadata(
+    state: State<'_, MediaState>,
+    title: String,
+    artist: String,
+    album: String,
+    cover: Option<String>,
+    duration: f64,
+) -> Result<(), String> {
+    state.set_metadata(&title, &artist, &album, cover.as_deref(), duration)
+}
+
+/// Update the OS media overlay (SMTC) playback status and position.
+#[tauri::command]
+pub fn update_media_playback(
+    state: State<'_, MediaState>,
+    status: String,
+    position: f64,
+) -> Result<(), String> {
+    state.set_playback(&status, position)
+}
+
 /// Exit the process. Called by the frontend after it has flushed its config.
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+/// Extract the first non-flag argument after the executable name.
+/// Used for "Открыть с помощью" / `MiscPlayer.exe <folder-or-file>`.
+pub(crate) fn extract_target_arg(args: &[String]) -> Option<String> {
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Canonicalise a path and strip the Windows `\\?\` verbatim prefix so track
+/// ids match the paths produced by the scanner.
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    #[cfg(target_os = "windows")]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
 }
 
 #[cfg(test)]
@@ -328,5 +537,23 @@ mod tests {
         apply_track_order(&mut tracks, &[]);
         let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn extracts_first_non_flag_argument_after_exe() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(extract_target_arg(&args(&["miscplayer.exe"])), None);
+        assert_eq!(
+            extract_target_arg(&args(&["miscplayer.exe", "--minimized"])),
+            None
+        );
+        assert_eq!(
+            extract_target_arg(&args(&["miscplayer.exe", "--minimized", r"C:\Music"])),
+            Some(r"C:\Music".to_string())
+        );
+        assert_eq!(
+            extract_target_arg(&args(&["miscplayer.exe", r"C:\Music\song.mp3"])),
+            Some(r"C:\Music\song.mp3".to_string())
+        );
     }
 }

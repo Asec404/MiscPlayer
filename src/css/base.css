@@ -273,6 +273,24 @@ body.is-maximized .resize-handle {
   display: none;
 }
 
+/* The mini player has a fixed height, so only its left/right edges are
+   draggable (native resize with min/max height locked to 124 px). */
+body.is-compact .resize-handle--w,
+body.is-compact .resize-handle--e {
+  display: block;
+  top: 28px;
+  bottom: 0;
+  width: 6px;
+}
+
+body.is-compact .resize-handle--w {
+  left: 0;
+}
+
+body.is-compact .resize-handle--e {
+  right: 0;
+}
+
 /* Titlebar */
 .titlebar {
   position: relative;
@@ -320,6 +338,7 @@ body.is-maximized .resize-handle {
 }
 
 .titlebar__pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -367,6 +386,19 @@ body.is-maximized .resize-handle {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+}
+
+/* Small accent dot shown on the Settings pill while a sleep timer is armed. */
+.titlebar__pill.has-timer::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-titlebar);
 }
 
 .titlebar__drag {
@@ -498,7 +530,8 @@ body.is-compact .titlebar__btn .icon {
   height: 13px;
 }
 
-/* The 400x124 mini player has a fixed size, so Maximize is not applicable. */
-body.is-compact #btnMaximize {
+/* The mini player has no room for the settings panel. */
+body.is-compact #btnMaximize,
+body.is-compact #btnSettings {
   display: none;
 }
