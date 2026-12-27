@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ru" data-accent="emerald">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>MiscPlayer</title>
+    <link rel="stylesheet" href="css/base.css" />
+    <link rel="stylesheet" href="css/layout.css" />
+    <link rel="stylesheet" href="css/components.css" />
+  </head>
+  <body>
+    <!-- Custom resize handles for the undecorated (frameless) window -->
+    <div class="resize-handle resize-handle--n" data-resize="North"></div>
+    <div class="resize-handle resize-handle--ne" data-resize="NorthEast"></div>
+    <div class="resize-handle resize-handle--e" data-resize="East"></div>
+    <div class="resize-handle resize-handle--se" data-resize="SouthEast"></div>
+    <div class="resize-handle resize-handle--s" data-resize="South"></div>
+    <div class="resize-handle resize-handle--sw" data-resize="SouthWest"></div>
+    <div class="resize-handle resize-handle--w" data-resize="West"></div>
+    <div class="resize-handle resize-handle--nw" data-resize="NorthWest"></div>
+
+    <div class="app" id="app">
+      <!-- Titlebar: brand + app toggles on the left, standard window controls on the right -->
+      <header class="titlebar" id="titlebar">
+        <div class="titlebar__brand" data-tauri-drag-region>
+          <img class="titlebar__logo" src="assets/logo.svg" alt="" draggable="false" data-tauri-drag-region />
+          <span class="titlebar__name" data-tauri-drag-region>MiscPlayer</span>
+        </div>
+        <!-- App toggles live next to the brand (outside the drag region) so
+             they never blend with the native window buttons on the right. -->
+        <div class="titlebar__tools" id="titlebarTools">
+          <button class="titlebar__pill" id="btnCompact" type="button" title="Мини-плеер (компактное окно 400×124)" aria-label="Мини-плеер" aria-pressed="false">
+            <span class="titlebar__pill-icon" data-icon="compact"></span>
+            <span class="titlebar__pill-label">Мини</span>
+          </button>
+          <button class="titlebar__pill" id="btnPin" type="button" title="Поверх всех окон" aria-label="Поверх всех окон" aria-pressed="false">
+            <span class="titlebar__pill-icon" data-icon="pin"></span>
+            <span class="titlebar__pill-label">Поверх</span>
+          </button>
+        </div>
+        <div class="titlebar__drag" data-tauri-drag-region></div>
+        <!-- Standard Windows 11 caption buttons: Minimize, Maximize/Restore, Close -->
+        <div class="titlebar__actions">
+          <button class="titlebar__btn" id="btnMinimize" type="button" title="Свернуть в трей" aria-label="Свернуть в трей">
+            <span data-icon="minimize"></span>
+          </button>
+          <button class="titlebar__btn" id="btnMaximize" type="button" title="Развернуть" aria-label="Развернуть" aria-pressed="false">
+            <span data-icon="maximize"></span>
+          </button>
+          <button class="titlebar__btn titlebar__btn--close" id="btnClose" type="button" title="Закрыть плеер" aria-label="Закрыть плеер">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Top bar: folder, search, accent colour switcher -->
+      <section class="topbar" id="topbar">
+        <div class="topbar__folder">
+          <button class="btn btn--folder" id="btnFolder" type="button" title="Выбрать папку с музыкой">
+            <span data-icon="folder"></span>
+            <span class="btn__label" id="btnFolderLabel">Выбрать папку</span>
+          </button>
+          <button class="icon-btn" id="btnRefresh" type="button" title="Обновить библиотеку" aria-label="Обновить библиотеку" hidden>
+            <span data-icon="refresh"></span>
+          </button>
+        </div>
+
+        <label class="search" for="searchInput">
+          <span class="search__icon" data-icon="search"></span>
+          <input
+            class="search__input"
+            id="searchInput"
+            type="text"
+            placeholder="Поиск по названию или исполнителю…"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="Поиск треков"
+          />
+          <kbd class="search__kbd">Ctrl F</kbd>
+          <button class="search__clear" id="btnClearSearch" type="button" title="Очистить поиск" aria-label="Очистить поиск" hidden>
+            <span data-icon="close"></span>
+          </button>
+        </label>
+
+        <div class="accents" id="accents" role="group" aria-label="Акцентный цвет">
+          <button class="accent-dot" type="button" data-accent="emerald" style="--dot: #1ed760" title="Изумрудный" aria-label="Изумрудный акцент"></button>
+          <button class="accent-dot" type="button" data-accent="violet" style="--dot: #8b5cf6" title="Фиолетовый" aria-label="Фиолетовый акцент"></button>
+          <button class="accent-dot" type="button" data-accent="amber" style="--dot: #f59e0b" title="Янтарный" aria-label="Янтарный акцент"></button>
+          <button class="accent-dot" type="button" data-accent="ice" style="--dot: #38bdf8" title="Ледяной синий" aria-label="Ледяной синий акцент"></button>
+        </div>
+      </section>
+
+      <!-- Library -->
+      <main class="content" id="content">
+        <div class="list-toolbar">
+          <div class="segmented" id="filterTabs" role="tablist" aria-label="Фильтр библиотеки">
+            <button class="segmented__btn is-active" type="button" data-filter="all" role="tab" aria-selected="true">
+              <span>Все треки</span>
+              <span class="segmented__count" id="countAll">0</span>
+            </button>
+            <button class="segmented__btn" type="button" data-filter="favorites" role="tab" aria-selected="false">
+              <span class="segmented__heart" data-icon="heart"></span>
+              <span>Избранное</span>
+              <span class="segmented__count" id="countFav">0</span>
+            </button>
+          </div>
+          <div class="list-toolbar__right">
+            <button class="btn btn--ghost btn--sm" id="btnResetOrder" type="button" title="Вернуть сортировку по алфавиту" hidden>
+              <span data-icon="reset"></span>
+              <span>Сбросить порядок</span>
+            </button>
+            <div class="list-toolbar__info" id="libraryInfo">Папка с музыкой не выбрана</div>
+          </div>
+        </div>
+
+        <div class="list" id="list" hidden>
+          <div class="list__head" aria-hidden="true">
+            <span class="col-grip"></span>
+            <span class="col-index">#</span>
+            <span class="col-title">Название</span>
+            <span class="col-album">Альбом</span>
+            <span class="col-duration">Длительность</span>
+            <span class="col-fav"></span>
+          </div>
+          <div class="list__body" id="trackList" role="list"></div>
+        </div>
+
+        <div class="empty" id="emptyState" hidden></div>
+      </main>
+
+      <!-- Equalizer popover (anchored above the player bar) -->
+      <aside class="eq-panel" id="eqPanel" aria-label="Эквалайзер" hidden>
+        <div class="eq-panel__head">
+          <div>
+            <div class="eq-panel__title">Эквалайзер</div>
+            <div class="eq-panel__preset" id="eqPresetLabel">Flat</div>
+          </div>
+          <button class="icon-btn" id="btnEqReset" type="button" title="Сбросить к Flat" aria-label="Сбросить эквалайзер">
+            <span data-icon="reset"></span>
+          </button>
+        </div>
+        <div class="eq-presets" id="eqPresets" role="group" aria-label="Пресеты эквалайзера"></div>
+        <div class="eq-bands" id="eqBands"></div>
+      </aside>
+
+      <!-- Bottom player bar -->
+      <footer class="player" id="player">
+        <div class="player__now">
+          <div class="player__cover" id="playerCover"></div>
+          <div class="player__meta">
+            <div class="player__title" id="playerTitle">Ничего не играет</div>
+            <div class="player__artist" id="playerArtist">Выберите трек из библиотеки</div>
+          </div>
+        </div>
+
+        <div class="player__center">
+          <div class="player__controls">
+            <button class="icon-btn control-btn" id="btnShuffle" type="button" title="Перемешать" aria-label="Перемешать" aria-pressed="false">
+              <span data-icon="shuffle"></span>
+            </button>
+            <button class="icon-btn control-btn" id="btnPrev" type="button" title="Предыдущий трек (глобальная медиаклавиша)" aria-label="Предыдущий трек">
+              <span data-icon="prev"></span>
+            </button>
+            <button class="play-btn" id="btnPlay" type="button" title="Воспроизвести (Space)" aria-label="Воспроизвести">
+              <span data-icon="play"></span>
+            </button>
+            <button class="icon-btn control-btn" id="btnNext" type="button" title="Следующий трек (глобальная медиаклавиша)" aria-label="Следующий трек">
+              <span data-icon="next"></span>
+            </button>
+            <button class="icon-btn control-btn" id="btnRepeat" type="button" title="Повтор: выключен" aria-label="Повтор" aria-pressed="false">
+              <span data-icon="repeat"></span>
+            </button>
+          </div>
+          <div class="player__progress">
+            <span class="time" id="timeCurrent">0:00</span>
+            <div class="slider" id="progressSlider" tabindex="0" role="slider" aria-label="Позиция воспроизведения" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="slider__track"><div class="slider__fill"></div></div>
+              <div class="slider__thumb"></div>
+            </div>
+            <span class="time" id="timeTotal">0:00</span>
+          </div>
+        </div>
+
+        <!-- Compact-mode volume: shown only in the mini player, synced with
+             the main volume slider/mute button and the GainNode. -->
+        <div class="compact-volume" id="compactVolume">
+          <button class="icon-btn" id="btnCompactMute" type="button" title="Выключить звук (M)" aria-label="Выключить звук" aria-pressed="false">
+            <span data-icon="volume"></span>
+          </button>
+          <div class="slider compact-volume__slider" id="compactVolumeSlider" tabindex="0" role="slider" aria-label="Громкость" aria-valuemin="0" aria-valuemax="100" aria-valuenow="80">
+            <div class="slider__track"><div class="slider__fill"></div></div>
+            <div class="slider__thumb"></div>
+          </div>
+        </div>
+
+        <div class="player__side">
+          <canvas class="visualizer" id="visualizer" aria-hidden="true"></canvas>
+          <button class="icon-btn" id="btnEq" type="button" title="Эквалайзер" aria-label="Эквалайзер" aria-pressed="false">
+            <span data-icon="eq"></span>
+          </button>
+          <div class="volume">
+            <button class="icon-btn" id="btnMute" type="button" title="Выключить звук (M)" aria-label="Выключить звук" aria-pressed="false">
+              <span data-icon="volume"></span>
+            </button>
+            <div class="slider volume__slider" id="volumeSlider" tabindex="0" role="slider" aria-label="Громкость" aria-valuemin="0" aria-valuemax="100" aria-valuenow="80">
+              <div class="slider__track"><div class="slider__fill"></div></div>
+              <div class="slider__thumb"></div>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+    <audio id="audio" preload="metadata" crossorigin="anonymous"></audio>
+
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>

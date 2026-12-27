@@ -1,0 +1,724 @@
+/* ==========================================================================
+   components.css — buttons, search, accents, sliders, equalizer, toasts
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Buttons
+   -------------------------------------------------------------------------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--ease),
+    border-color 0.16s var(--ease),
+    color 0.16s var(--ease),
+    transform 0.12s var(--ease),
+    filter 0.16s var(--ease);
+}
+
+.btn:active {
+  transform: scale(0.97);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  transform: none;
+}
+
+.btn .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.btn--folder {
+  min-width: 0;
+  max-width: 300px;
+  background: var(--bg-card);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.btn--folder [data-icon] {
+  color: var(--accent);
+}
+
+.btn--folder:hover:not(:disabled) {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+}
+
+.btn__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn--accent {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  box-shadow: 0 6px 22px var(--accent-glow);
+}
+
+.btn--accent:hover {
+  filter: brightness(1.08);
+}
+
+.btn--ghost {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.btn--ghost:hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.btn--sm {
+  height: 30px;
+  padding: 0 11px;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.btn--sm .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    color 0.15s var(--ease),
+    background-color 0.15s var(--ease),
+    transform 0.12s var(--ease);
+}
+
+.icon-btn .icon {
+  width: 19px;
+  height: 19px;
+}
+
+.icon-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.icon-btn:active {
+  transform: scale(0.93);
+}
+
+.icon-btn.is-active {
+  color: var(--accent);
+}
+
+.icon-btn.is-spinning .icon {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.control-btn {
+  position: relative;
+}
+
+.control-btn .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.control-btn.is-active {
+  color: var(--accent);
+}
+
+/* Small dot under shuffle / repeat when enabled */
+.control-btn.is-active::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+
+/* Repeat-one: show a "1" badge instead of the dot */
+.control-btn.is-one::after {
+  content: "1";
+  bottom: 0;
+  display: grid;
+  place-items: center;
+  width: 11px;
+  height: 11px;
+  font-size: 8px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--accent-contrast);
+  background: var(--accent);
+}
+
+.play-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin: 0 4px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  box-shadow: 0 4px 16px var(--accent-glow);
+  cursor: pointer;
+  transition:
+    transform 0.14s var(--ease),
+    filter 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
+}
+
+.play-btn .icon {
+  width: 22px;
+  height: 22px;
+}
+
+.play-btn:hover {
+  transform: scale(1.06);
+  filter: brightness(1.07);
+}
+
+.play-btn:active {
+  transform: scale(0.96);
+}
+
+/* --------------------------------------------------------------------------
+   Search
+   -------------------------------------------------------------------------- */
+.search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 38px;
+  padding: 0 8px 0 13px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  cursor: text;
+  transition:
+    border-color 0.16s var(--ease),
+    background-color 0.16s var(--ease),
+    box-shadow 0.16s var(--ease);
+}
+
+.search:focus-within {
+  background: #202020;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.search__icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.search__icon .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.search:focus-within .search__icon {
+  color: var(--accent);
+}
+
+.search__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.search__input::placeholder {
+  color: var(--text-muted);
+}
+
+.search__kbd {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.search:focus-within .search__kbd,
+.search.has-query .search__kbd {
+  display: none;
+}
+
+.search__clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.search__clear .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.search__clear:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--text);
+}
+
+/* --------------------------------------------------------------------------
+   Accent colour switcher
+   -------------------------------------------------------------------------- */
+.accents {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: end;
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.accent-dot {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--dot);
+  cursor: pointer;
+  transition:
+    transform 0.16s var(--ease),
+    box-shadow 0.16s var(--ease);
+}
+
+.accent-dot:hover {
+  transform: scale(1.14);
+}
+
+.accent-dot.is-active {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--dot),
+    0 0 12px var(--dot);
+}
+
+/* --------------------------------------------------------------------------
+   Segmented filter tabs
+   -------------------------------------------------------------------------- */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.segmented__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--ease),
+    color 0.16s var(--ease);
+}
+
+.segmented__btn:hover {
+  color: var(--text);
+}
+
+.segmented__btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.segmented__heart .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.segmented__count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: inherit;
+}
+
+.segmented__btn.is-active .segmented__count {
+  background: var(--accent-glow);
+  color: var(--accent);
+}
+
+/* --------------------------------------------------------------------------
+   Custom sliders (horizontal + vertical)
+   -------------------------------------------------------------------------- */
+.slider {
+  --value: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  height: 20px;
+  padding: 0;
+  touch-action: none;
+  cursor: pointer;
+  outline: none;
+}
+
+.slider__track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+  transition: height 0.14s var(--ease);
+}
+
+.slider__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--value) * 100%);
+  border-radius: inherit;
+  background: var(--accent);
+  transition:
+    background-color 0.16s var(--ease),
+    filter 0.16s var(--ease);
+}
+
+.slider__thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--value) * 100%);
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.55);
+  transform: translate(-50%, -50%) scale(0.8);
+  pointer-events: none;
+  transition:
+    transform 0.12s var(--ease),
+    box-shadow 0.12s var(--ease);
+}
+
+.slider:hover .slider__track,
+.slider.is-dragging .slider__track {
+  height: 6px;
+}
+
+.slider:hover .slider__fill,
+.slider.is-dragging .slider__fill {
+  filter: brightness(1.12);
+}
+
+.slider:hover .slider__thumb,
+.slider.is-dragging .slider__thumb,
+.slider:focus-visible .slider__thumb {
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.slider:focus-visible .slider__thumb {
+  box-shadow: 0 0 0 4px var(--accent-glow);
+}
+
+/* Progress slider: accent fill always visible */
+#progressSlider .slider__fill {
+  background: var(--accent);
+}
+
+#progressSlider .slider__thumb {
+  background: var(--accent);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+
+/* Volume slider muted state */
+.volume.is-muted .slider__fill {
+  background: var(--text-muted);
+}
+
+/* Vertical sliders (equalizer bands) */
+.slider--vertical {
+  flex: none;
+  justify-content: center;
+  width: 28px;
+  height: 128px;
+}
+
+.slider--vertical .slider__track {
+  width: 4px;
+  height: 100%;
+  transition: width 0.14s var(--ease);
+}
+
+.slider--vertical .slider__fill {
+  inset: auto 0 0 0;
+  width: 100%;
+  height: calc(var(--value) * 100%);
+  background: var(--accent);
+}
+
+.slider--vertical .slider__thumb {
+  top: calc((1 - var(--value)) * 100%);
+  left: 50%;
+  background: var(--text);
+  transform: translate(-50%, -50%) scale(0.85);
+}
+
+.slider--vertical:hover .slider__track,
+.slider--vertical.is-dragging .slider__track {
+  width: 6px;
+}
+
+.slider--vertical:hover .slider__thumb,
+.slider--vertical.is-dragging .slider__thumb,
+.slider--vertical:focus-visible .slider__thumb {
+  transform: translate(-50%, -50%) scale(1);
+}
+
+/* --------------------------------------------------------------------------
+   Equalizer popover
+   -------------------------------------------------------------------------- */
+.eq-panel {
+  position: absolute;
+  right: 22px;
+  bottom: calc(var(--player-h) + 12px);
+  z-index: 45;
+  width: 372px;
+  padding: 18px 18px 16px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  animation: eq-pop 0.16s var(--ease);
+}
+
+@keyframes eq-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.eq-panel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.eq-panel__title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.eq-panel__preset {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.eq-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.eq-preset {
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.15s var(--ease),
+    border-color 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+
+.eq-preset:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.eq-preset.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.eq-bands {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 2px 0;
+}
+
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.eq-band__value {
+  min-width: 42px;
+  padding: 2px 0;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.eq-band__label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
+   Toasts
+   -------------------------------------------------------------------------- */
+.toast-stack {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--player-h) + 18px);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: min(520px, 80vw);
+  padding: 10px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-toast);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+  font-size: 12.5px;
+  color: var(--text);
+  animation: toast-in 0.2s var(--ease);
+}
+
+.toast .icon {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+.toast--error .icon {
+  color: var(--danger);
+}
+
+.toast.is-leaving {
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 0.2s var(--ease),
+    transform 0.2s var(--ease);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

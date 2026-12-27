@@ -1,0 +1,453 @@
+// DOM references and pure view-update helpers.
+//
+// ui.js never touches application state or audio: main.js computes values and
+// calls these functions to reflect them in the interface.
+
+import { icon } from "./icons.js";
+import { setSlider } from "./slider.js";
+import { basename, escapeHtml, formatTime, formatTotalDuration, tracksLabel } from "./utils.js";
+
+const $ = (id) => document.getElementById(id);
+
+export const els = {
+  titlebar: $("titlebar"),
+  btnCompact: $("btnCompact"),
+  btnPin: $("btnPin"),
+  btnMinimize: $("btnMinimize"),
+  btnMaximize: $("btnMaximize"),
+  btnClose: $("btnClose"),
+
+  topbar: $("topbar"),
+  btnFolder: $("btnFolder"),
+  btnRefresh: $("btnRefresh"),
+  btnFolderLabel: $("btnFolderLabel"),
+  search: document.querySelector(".search"),
+  searchInput: $("searchInput"),
+  btnClearSearch: $("btnClearSearch"),
+  accents: $("accents"),
+
+  filterTabs: $("filterTabs"),
+  countAll: $("countAll"),
+  countFav: $("countFav"),
+  libraryInfo: $("libraryInfo"),
+
+  content: $("content"),
+  list: $("list"),
+  trackList: $("trackList"),
+  btnResetOrder: $("btnResetOrder"),
+  emptyState: $("emptyState"),
+
+  eqPanel: $("eqPanel"),
+  eqPresets: $("eqPresets"),
+  eqBands: $("eqBands"),
+  eqPresetLabel: $("eqPresetLabel"),
+  btnEqReset: $("btnEqReset"),
+
+  player: $("player"),
+  playerCover: $("playerCover"),
+  playerTitle: $("playerTitle"),
+  playerArtist: $("playerArtist"),
+  btnShuffle: $("btnShuffle"),
+  btnPrev: $("btnPrev"),
+  btnPlay: $("btnPlay"),
+  btnNext: $("btnNext"),
+  btnRepeat: $("btnRepeat"),
+  timeCurrent: $("timeCurrent"),
+  timeTotal: $("timeTotal"),
+  progressSlider: $("progressSlider"),
+
+  visualizer: $("visualizer"),
+  btnEq: $("btnEq"),
+  volume: document.querySelector(".volume"),
+  btnMute: $("btnMute"),
+  volumeSlider: $("volumeSlider"),
+  compactVolume: $("compactVolume"),
+  btnCompactMute: $("btnCompactMute"),
+  compactVolumeSlider: $("compactVolumeSlider"),
+
+  toastStack: $("toastStack"),
+  audio: $("audio"),
+};
+
+/* --------------------------------------------------------------------------
+   Library toolbar / chrome
+   -------------------------------------------------------------------------- */
+
+export function setSearchClearVisible(hasQuery) {
+  els.btnClearSearch.hidden = !hasQuery;
+  els.search?.classList.toggle("has-query", hasQuery);
+}
+
+export function setFilterUI(filter) {
+  els.filterTabs.querySelectorAll("[data-filter]").forEach((button) => {
+    const active = button.dataset.filter === filter;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+}
+
+export function updateCounts(total, favorites) {
+  els.countAll.textContent = String(total);
+  els.countFav.textContent = String(favorites);
+}
+
+export function updateLibraryInfo({ folder, count, totalDuration }) {
+  if (!folder) {
+    els.libraryInfo.textContent = "Папка с музыкой не выбрана";
+    els.libraryInfo.title = "";
+    return;
+  }
+  const parts = [basename(folder), tracksLabel(count)];
+  if (count > 0) parts.push(formatTotalDuration(totalDuration));
+  els.libraryInfo.textContent = parts.join(" · ");
+  els.libraryInfo.title = folder;
+}
+
+/** Reflect scanning state on the folder / refresh buttons. */
+export function setLoading(loading, folder) {
+  els.btnFolder.disabled = loading;
+  els.btnRefresh.disabled = loading;
+  els.btnRefresh.hidden = !folder;
+  els.btnRefresh.classList.toggle("is-spinning", loading);
+  els.btnFolderLabel.textContent = loading ? "Сканирование…" : folder ? basename(folder) : "Выбрать папку";
+  els.btnFolder.title = folder
+    ? `Текущая папка: ${folder}\nНажмите, чтобы выбрать другую`
+    : "Выбрать папку с музыкой";
+}
+
+/* --------------------------------------------------------------------------
+   Track list / empty state
+   -------------------------------------------------------------------------- */
+
+function rowTemplate(track, index, position, { isCurrent, isPlaying, isFavorite, reorderable }) {
+  const title = escapeHtml(track.title || "Без названия");
+  const artist = escapeHtml(track.artist || "Неизвестный исполнитель");
+  const album = escapeHtml(track.album || "—");
+  const cover = track.cover
+    ? `<img src="${track.cover}" alt="" loading="lazy" decoding="async" draggable="false" />`
+    : `<span class="cover-fallback">${icon("note")}</span>`;
+
+  const classes = ["track"];
+  if (isCurrent) {
+    classes.push("is-playing");
+    if (!isPlaying) classes.push("is-paused");
+  }
+
+  return `<div class="${classes.join(" ")}" data-index="${index}" data-id="${escapeHtml(track.id)}" role="listitem" tabindex="0" draggable="${reorderable ? "true" : "false"}" aria-label="${title} — ${artist}">
+    <span class="track__grip" aria-hidden="true" title="Перетащите, чтобы изменить порядок">${icon("grip")}</span>
+    <div class="track__index" aria-hidden="true">
+      <span class="track__num">${position}</span>
+      <span class="track__play-hint">${icon("play")}</span>
+      <span class="track__eq"><i></i><i></i><i></i></span>
+    </div>
+    <div class="track__main">
+      <div class="track__cover">${cover}</div>
+      <div class="track__text">
+        <div class="track__title" title="${title}">${title}</div>
+        <div class="track__artist" title="${artist}">${artist}</div>
+      </div>
+    </div>
+    <div class="track__album" title="${album}">${album}</div>
+    <div class="track__duration">${formatTime(track.duration)}</div>
+    <button class="track__fav${isFavorite ? " is-active" : ""}" type="button" data-action="favorite" title="${isFavorite ? "Убрать из избранного" : "В избранное"}" aria-label="${isFavorite ? "Убрать из избранного" : "Добавить в избранное"}" aria-pressed="${isFavorite}">
+      ${icon(isFavorite ? "heart" : "heartOutline")}
+    </button>
+  </div>`;
+}
+
+function emptyTemplate(info) {
+  const formats = `<div class="empty__formats">${["MP3", "FLAC", "OGG", "WAV", "M4A"]
+    .map((format) => `<span class="empty__format">${format}</span>`)
+    .join("")}</div>`;
+
+  const card = ({ art, spinning = false, title, text, action = null, actionLabel = "", actionIcon = "folder", showFormats = false }) => `
+    <div class="empty__card">
+      <div class="empty__art${spinning ? " empty__art--spinning" : ""}">${icon(art)}</div>
+      <h2 class="empty__title">${title}</h2>
+      <p class="empty__text">${text}</p>
+      ${
+        action
+          ? `<button class="btn btn--accent empty__btn" type="button" data-empty-action="${action}">${icon(actionIcon)}<span>${actionLabel}</span></button>`
+          : ""
+      }
+      ${showFormats ? formats : ""}
+    </div>`;
+
+  if (info.loading) {
+    return card({
+      art: "refresh",
+      spinning: true,
+      title: "Сканируем папку…",
+      text: "Читаем теги и обложки аудиофайлов. Для больших библиотек это может занять несколько секунд.",
+    });
+  }
+
+  if (!info.hasFolder) {
+    return card({
+      art: "note",
+      title: "Ваша музыка — здесь",
+      text: "Выберите папку с аудиофайлами на компьютере. MiscPlayer просканирует вложенные папки, прочитает теги и обложки и соберёт библиотеку.",
+      action: "select",
+      actionLabel: "Выбрать папку с музыкой",
+      actionIcon: "folder",
+      showFormats: true,
+    });
+  }
+
+  if (info.totalTracks === 0) {
+    const skippedNote =
+      info.skipped > 0
+        ? `Найдено поддерживаемых файлов: ${info.skipped}, но их не удалось прочитать. Попробуйте выбрать другую папку.`
+        : "В выбранной папке и её подпапках не найдено аудиофайлов. Поддерживаемые форматы:";
+    return card({
+      art: "folder",
+      title: "В папке нет музыки",
+      text: skippedNote,
+      action: "select",
+      actionLabel: "Выбрать другую папку",
+      actionIcon: "folder",
+      showFormats: info.skipped === 0,
+    });
+  }
+
+  if (info.query) {
+    const scope = info.filter === "favorites" ? "в избранном " : "";
+    return card({
+      art: "search",
+      title: "Ничего не найдено",
+      text: `По запросу «${escapeHtml(info.query)}» ${scope}ничего нет. Попробуйте изменить запрос или очистите поиск.`,
+      action: "clear-search",
+      actionLabel: "Очистить поиск",
+      actionIcon: "close",
+    });
+  }
+
+  // Library has tracks, there is no search query, yet nothing is visible:
+  // the user is on the "Favorites" tab with an empty favourites list.
+  return card({
+    art: "heart",
+    title: "В избранном пока пусто",
+    text: "Нажмите на сердечко рядом с треком, чтобы добавить его в избранное. Избранные треки сохраняются между запусками.",
+    action: "show-all",
+    actionLabel: "Показать все треки",
+    actionIcon: "heart",
+  });
+}
+
+/**
+ * Render the visible rows (or the empty state).
+ * `empty` describes the library for empty-state selection.
+ */
+export function renderTrackList({ visible, currentId, isPlaying, favorites, reorderable = false, empty }) {
+  els.trackList.classList.toggle("is-reorderable", Boolean(reorderable));
+  if (visible.length === 0) {
+    els.list.hidden = true;
+    els.trackList.innerHTML = "";
+    els.emptyState.innerHTML = emptyTemplate(empty);
+    els.emptyState.hidden = false;
+    return;
+  }
+
+  els.emptyState.hidden = true;
+  els.emptyState.innerHTML = "";
+  els.list.hidden = false;
+
+  const html = visible
+    .map(({ track, index }, position) =>
+      rowTemplate(track, index, position + 1, {
+        isCurrent: track.id === currentId,
+        isPlaying,
+        isFavorite: favorites.has(track.id),
+        reorderable,
+      }),
+    )
+    .join("");
+  els.trackList.innerHTML = html;
+}
+
+/** Show or hide the "Сбросить порядок" button in the library toolbar. */
+export function setResetOrderVisible(visible) {
+  els.btnResetOrder.hidden = !visible;
+}
+
+/** Toggle the "playing" indicators on existing rows without re-rendering. */
+export function syncPlayingState(currentId, isPlaying) {
+  for (const row of els.trackList.children) {
+    const isCurrent = row.dataset.id === currentId;
+    row.classList.toggle("is-playing", isCurrent);
+    row.classList.toggle("is-paused", isCurrent && !isPlaying);
+  }
+}
+
+/** Scroll the playing row into view (if it is present in the filtered list). */
+export function revealCurrent(currentId) {
+  if (!currentId) return;
+  for (const row of els.trackList.children) {
+    if (row.dataset.id === currentId) {
+      row.scrollIntoView({ block: "nearest" });
+      return;
+    }
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Now playing / transport
+   -------------------------------------------------------------------------- */
+
+export function updateNowPlaying(track) {
+  if (!track) {
+    els.playerTitle.textContent = "Ничего не играет";
+    els.playerTitle.title = "";
+    els.playerArtist.textContent = "Выберите трек из библиотеки";
+    els.playerArtist.title = "";
+    els.playerCover.innerHTML = `<span class="cover-fallback">${icon("note")}</span>`;
+    document.title = "MiscPlayer";
+    return;
+  }
+
+  const artist = track.artist || "Неизвестный исполнитель";
+  els.playerTitle.textContent = track.title || "Без названия";
+  els.playerTitle.title = els.playerTitle.textContent;
+  els.playerArtist.textContent = artist;
+  els.playerArtist.title = artist;
+  els.playerCover.innerHTML = track.cover
+    ? `<img src="${track.cover}" alt="" draggable="false" />`
+    : `<span class="cover-fallback">${icon("note")}</span>`;
+  document.title = `${track.title || "Без названия"} — ${artist}`;
+}
+
+export function updatePlayButtons(isPlaying) {
+  els.btnPlay.innerHTML = icon(isPlaying ? "pause" : "play");
+  els.btnPlay.title = isPlaying ? "Пауза (Space)" : "Воспроизвести (Space)";
+  els.btnPlay.setAttribute("aria-label", isPlaying ? "Пауза" : "Воспроизвести");
+}
+
+export function updateProgress(current, duration) {
+  const dur = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  const rawCurrent = Number.isFinite(current) ? current : 0;
+  const cur = dur > 0 ? Math.min(Math.max(0, rawCurrent), dur) : 0;
+  const fraction = dur > 0 ? cur / dur : 0;
+  els.timeCurrent.textContent = formatTime(cur);
+  els.timeTotal.textContent = formatTime(dur);
+  setSlider(els.progressSlider, fraction, `${formatTime(cur)} из ${formatTime(dur)}`);
+}
+
+function updateMuteButton(button, muted) {
+  const slot = button.querySelector("[data-icon]");
+  if (slot) {
+    slot.dataset.icon = muted ? "volumeMute" : "volume";
+    slot.innerHTML = icon(muted ? "volumeMute" : "volume");
+  }
+  button.title = muted ? "Включить звук (M)" : "Выключить звук (M)";
+  button.setAttribute("aria-label", muted ? "Включить звук" : "Выключить звук");
+  button.setAttribute("aria-pressed", String(Boolean(muted)));
+}
+
+export function updateVolumeUI(volume, muted) {
+  const shown = muted ? 0 : volume;
+  const text = `${Math.round(shown * 100)}%`;
+  setSlider(els.volumeSlider, shown, text);
+  setSlider(els.compactVolumeSlider, shown, text);
+
+  const silent = muted || volume === 0;
+  els.volume.classList.toggle("is-muted", silent);
+  els.compactVolume.classList.toggle("is-muted", silent);
+  updateMuteButton(els.btnMute, muted);
+  updateMuteButton(els.btnCompactMute, muted);
+}
+
+export function updateShuffleUI(enabled) {
+  els.btnShuffle.classList.toggle("is-active", enabled);
+  els.btnShuffle.setAttribute("aria-pressed", String(enabled));
+  els.btnShuffle.title = enabled ? "Перемешивание: включено" : "Перемешивание: выключено";
+}
+
+export function updateRepeatUI(mode) {
+  const labels = {
+    off: "Повтор: выключен",
+    all: "Повтор: весь список",
+    one: "Повтор: один трек",
+  };
+  els.btnRepeat.classList.toggle("is-active", mode !== "off");
+  els.btnRepeat.classList.toggle("is-one", mode === "one");
+  els.btnRepeat.setAttribute("aria-pressed", String(mode !== "off"));
+  els.btnRepeat.title = labels[mode] || labels.off;
+  els.btnRepeat.setAttribute("aria-label", labels[mode] || labels.off);
+}
+
+/* --------------------------------------------------------------------------
+   Window chrome / settings
+   -------------------------------------------------------------------------- */
+
+/** Replace the icon of a titlebar pill without wiping its text label. */
+function setPillIcon(button, name) {
+  const slot = button.querySelector(".titlebar__pill-icon");
+  if (slot) slot.innerHTML = icon(name);
+}
+
+export function updatePinUI(enabled) {
+  els.btnPin.classList.toggle("is-active", enabled);
+  els.btnPin.setAttribute("aria-pressed", String(enabled));
+  els.btnPin.title = enabled ? "Поверх всех окон: включено" : "Поверх всех окон";
+  els.btnPin.setAttribute("aria-label", els.btnPin.title);
+}
+
+export function updateFullscreenUI(fullscreen) {
+  document.body.classList.toggle("is-fullscreen", fullscreen);
+}
+
+export function updateCompactUI(compact) {
+  document.body.classList.toggle("is-compact", compact);
+  els.btnCompact.classList.toggle("is-active", compact);
+  setPillIcon(els.btnCompact, compact ? "expand" : "compact");
+  const label = els.btnCompact.querySelector(".titlebar__pill-label");
+  if (label) label.textContent = compact ? "Развернуть" : "Мини";
+  els.btnCompact.title = compact
+    ? "Вернуть обычный вид"
+    : "Мини-плеер (компактное окно 400×124)";
+  els.btnCompact.setAttribute("aria-label", compact ? "Вернуть обычный вид" : "Мини-плеер");
+  els.btnCompact.setAttribute("aria-pressed", String(compact));
+}
+
+export function updateMaximizeUI(maximized) {
+  document.body.classList.toggle("is-maximized", maximized);
+  els.btnMaximize.innerHTML = icon(maximized ? "restore" : "maximize");
+  els.btnMaximize.title = maximized ? "Восстановить" : "Развернуть";
+  els.btnMaximize.setAttribute("aria-label", maximized ? "Восстановить" : "Развернуть");
+  els.btnMaximize.setAttribute("aria-pressed", String(maximized));
+}
+
+export function updateAccentUI(accent) {
+  document.documentElement.dataset.accent = accent;
+  els.accents.querySelectorAll("[data-accent]").forEach((button) => {
+    const active = button.dataset.accent === accent;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
+
+export function setEqButtonActive(active) {
+  els.btnEq.classList.toggle("is-active", active);
+  els.btnEq.setAttribute("aria-pressed", String(active));
+}
+
+/* --------------------------------------------------------------------------
+   Toasts
+   -------------------------------------------------------------------------- */
+
+export function showToast(message, type = "info") {
+  const toast = document.createElement("div");
+  const iconName = type === "error" ? "alert" : type === "success" ? "check" : "note";
+  toast.className = `toast${type === "error" ? " toast--error" : ""}`;
+  toast.innerHTML = `${icon(iconName)}<span>${escapeHtml(message)}</span>`;
+  els.toastStack.appendChild(toast);
+
+  while (els.toastStack.children.length > 3) {
+    els.toastStack.firstElementChild?.remove();
+  }
+
+  window.setTimeout(() => {
+    toast.classList.add("is-leaving");
+    window.setTimeout(() => toast.remove(), 240);
+  }, 3600);
+}

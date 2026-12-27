@@ -1,0 +1,32 @@
+# Dependencies / build output
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+dist/
+build/
+*.exe
+
+# Rust
+**/*.rs.bk
+*.pdb
+
+# Local environment / logs / temp
+.env
+.env.*
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+.vscode/
+.idea/
+
+# Local music used for manual testing (never commit media)
+sample-music/
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.wav
