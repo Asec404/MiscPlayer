@@ -23,6 +23,8 @@ Get-Content -Raw file.js | node --input-type=module --check   # syntax-check a J
 
 The release profile (`lto`, `opt-level = "s"`, `codegen-units = 1`, `panic = "abort"`, `strip`) makes full builds slow (minutes). Use `cargo check` while iterating.
 
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) on `windows-latest` when a `v*` tag is pushed (or via manual `workflow_dispatch` with a `tag` input): Rust stable + `Swatinem/rust-cache@v2` (workspaces `src-tauri -> target`), `cargo install tauri-cli --version "^2" --locked`, `cargo tauri build --no-bundle`, the exe is moved to the repo root as `MiscPlayer.exe`, and `softprops/action-gh-release@v2` publishes the release with auto-generated notes and the attached exe. Bump the version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and the `#settingsVersion` fallback in `src/index.html` before tagging.
+
 ---
 
 ## 2. Architecture

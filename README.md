@@ -125,6 +125,25 @@ src-tauri\target\release\miscplayer.exe
 
 Для сборки полноценного установщика NSIS достаточно выполнить `cargo tauri build` без `--no-bundle` (потребуется WiX/NSIS, который Tauri CLI скачивает автоматически).
 
+### Автоматическая сборка релиза (GitHub Actions)
+
+Релиз собирается workflow `.github/workflows/release.yml` на `windows-latest` (Rust stable, кэш Cargo, `cargo tauri build --no-bundle`, `softprops/action-gh-release@v2`).
+
+Чтобы выпустить новую версию:
+
+1. Поднимите номер версии в `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` и в фолбэке `#settingsVersion` в `src/index.html`.
+2. Закоммитьте и запушьте изменения в `main`.
+3. Создайте и отправьте тег формата `v*`:
+
+   ```powershell
+   git tag -a v0.3.1 -m "MiscPlayer v0.3.1"
+   git push origin v0.3.1
+   ```
+
+Workflow соберёт `MiscPlayer.exe`, создаст GitHub Release с прикреплённым файлом и автоматически сгенерированным списком изменений (по коммитам с прошлого тега).
+
+Ручной запуск: вкладка **Actions** → **Release** → **Run workflow**, укажите тег (например, `v0.3.1`). Сборка идёт из выбранной ветки/тега, а релиз публикуется под указанным тегом (если тега ещё нет, он будет создан на этом коммите).
+
 ### Проверка бэкенда без сборки
 
 ```powershell
