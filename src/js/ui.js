@@ -5,7 +5,7 @@
 
 import { icon } from "./icons.js";
 import { setSlider } from "./slider.js";
-import { basename, escapeHtml, formatTime, formatTotalDuration, tracksLabel } from "./utils.js";
+import { basename, clamp, escapeHtml, formatTime, formatTotalDuration, tracksLabel } from "./utils.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -14,14 +14,21 @@ export const els = {
   btnCompact: $("btnCompact"),
   btnPin: $("btnPin"),
   btnSettings: $("btnSettings"),
+  btnStats: $("btnStats"),
   btnMinimize: $("btnMinimize"),
   btnMaximize: $("btnMaximize"),
   btnClose: $("btnClose"),
 
   settingsPanel: $("settingsPanel"),
   btnSettingsClose: $("btnSettingsClose"),
+  settingsVersion: $("settingsVersion"),
   switchAutostart: $("switchAutostart"),
   switchAutoRefresh: $("switchAutoRefresh"),
+  switchNormalize: $("switchNormalize"),
+  switchExplorer: $("switchExplorer"),
+  btnCheckUpdates: $("btnCheckUpdates"),
+  btnOpenDataFolder: $("btnOpenDataFolder"),
+  updateStatus: $("updateStatus"),
   sleepOptions: $("sleepOptions"),
   sleepStatus: $("sleepStatus"),
 
@@ -42,8 +49,38 @@ export const els = {
   content: $("content"),
   list: $("list"),
   trackList: $("trackList"),
+  listHead: document.querySelector(".list__head"),
   btnResetOrder: $("btnResetOrder"),
+  btnExportM3u: $("btnExportM3u"),
+  btnRevealCurrent: $("btnRevealCurrent"),
   emptyState: $("emptyState"),
+
+  selectionBar: $("selectionBar"),
+  selectionCount: $("selectionCount"),
+  btnSelectionFav: $("btnSelectionFav"),
+  selectionFavLabel: $("selectionFavLabel"),
+  btnSelectionQueue: $("btnSelectionQueue"),
+  btnSelectionDelete: $("btnSelectionDelete"),
+  btnSelectionClear: $("btnSelectionClear"),
+
+  btnQueue: $("btnQueue"),
+  queueBadge: $("queueBadge"),
+  queuePanel: $("queuePanel"),
+  queueSubtitle: $("queueSubtitle"),
+  queueList: $("queueList"),
+  btnQueueClear: $("btnQueueClear"),
+  btnQueueClose: $("btnQueueClose"),
+
+  statsOverlay: $("statsOverlay"),
+  statsPanel: $("statsPanel"),
+  btnStatsClose: $("btnStatsClose"),
+  btnClearHistory: $("btnClearHistory"),
+  statsTabs: $("statsTabs"),
+  statsPeriods: $("statsPeriods"),
+  statsBody: $("statsBody"),
+  statsSubtitle: $("statsSubtitle"),
+
+  dropOverlay: $("dropOverlay"),
 
   eqPanel: $("eqPanel"),
   eqPresets: $("eqPresets"),
@@ -75,6 +112,16 @@ export const els = {
 
   toastStack: $("toastStack"),
   audio: $("audio"),
+
+  trackMenu: $("trackMenu"),
+  trackMenuFavLabel: $("trackMenuFavLabel"),
+  trackMenuDeleteLabel: $("trackMenuDeleteLabel"),
+  confirmDialog: $("confirmDialog"),
+  confirmTitle: $("confirmTitle"),
+  confirmText: $("confirmText"),
+  confirmPath: $("confirmPath"),
+  btnConfirmCancel: $("btnConfirmCancel"),
+  btnConfirmOk: $("btnConfirmOk"),
 };
 
 /* --------------------------------------------------------------------------
@@ -127,7 +174,12 @@ export function setLoading(loading, folder) {
    Track list / empty state
    -------------------------------------------------------------------------- */
 
-function rowTemplate(track, index, position, { isCurrent, isPlaying, isFavorite, reorderable }) {
+function rowTemplate(
+  track,
+  index,
+  position,
+  { isCurrent, isPlaying, isFavorite, isSelected, reorderable },
+) {
   const title = escapeHtml(track.title || "Без названия");
   const artist = escapeHtml(track.artist || "Неизвестный исполнитель");
   const album = escapeHtml(track.album || "—");
@@ -140,8 +192,9 @@ function rowTemplate(track, index, position, { isCurrent, isPlaying, isFavorite,
     classes.push("is-playing");
     if (!isPlaying) classes.push("is-paused");
   }
+  if (isSelected) classes.push("is-selected");
 
-  return `<div class="${classes.join(" ")}" data-index="${index}" data-id="${escapeHtml(track.id)}" role="listitem" tabindex="0" draggable="${reorderable ? "true" : "false"}" aria-label="${title} — ${artist}">
+  return `<div class="${classes.join(" ")}" data-index="${index}" data-id="${escapeHtml(track.id)}" role="listitem" tabindex="0" aria-selected="${isSelected ? "true" : "false"}" aria-label="${title} — ${artist}">
     <span class="track__grip" aria-hidden="true" title="Перетащите, чтобы изменить порядок">${icon("grip")}</span>
     <div class="track__index" aria-hidden="true">
       <span class="track__num">${position}</span>
@@ -246,7 +299,15 @@ function emptyTemplate(info) {
  * Render the visible rows (or the empty state).
  * `empty` describes the library for empty-state selection.
  */
-export function renderTrackList({ visible, currentId, isPlaying, favorites, reorderable = false, empty }) {
+export function renderTrackList({
+  visible,
+  currentId,
+  isPlaying,
+  favorites,
+  selectedIds = new Set(),
+  reorderable = false,
+  empty,
+}) {
   els.trackList.classList.toggle("is-reorderable", Boolean(reorderable));
   if (visible.length === 0) {
     els.list.hidden = true;
@@ -266,6 +327,7 @@ export function renderTrackList({ visible, currentId, isPlaying, favorites, reor
         isCurrent: track.id === currentId,
         isPlaying,
         isFavorite: favorites.has(track.id),
+        isSelected: selectedIds.has(track.id),
         reorderable,
       }),
     )
@@ -276,6 +338,40 @@ export function renderTrackList({ visible, currentId, isPlaying, favorites, reor
 /** Show or hide the "Сбросить порядок" button in the library toolbar. */
 export function setResetOrderVisible(visible) {
   els.btnResetOrder.hidden = !visible;
+}
+
+/** Show or hide the "К текущему треку" and M3U export buttons. */
+export function setLibraryActionsVisible({ current = false, exportable = false } = {}) {
+  els.btnRevealCurrent.hidden = !current;
+  els.btnExportM3u.hidden = !exportable;
+}
+
+/** Reflect the active sort column/direction on the list header buttons. */
+export function updateSortUI(field, dir) {
+  els.listHead.querySelectorAll("[data-sort]").forEach((button) => {
+    const active = Boolean(field) && button.dataset.sort === field;
+    button.classList.toggle("is-active", active);
+    button.classList.toggle("is-desc", active && dir === "desc");
+    if (active) {
+      button.setAttribute(
+        "aria-sort",
+        dir === "desc" ? "descending" : "ascending",
+      );
+    } else {
+      button.removeAttribute("aria-sort");
+    }
+  });
+}
+
+/** Reflect the multi-selection state in the selection bar. */
+export function updateSelectionUI({ count = 0, allFavorite = false } = {}) {
+  els.selectionBar.hidden = count <= 0;
+  if (count <= 0) return;
+  els.selectionCount.textContent = `Выбрано: ${count}`;
+  els.selectionFavLabel.textContent = allFavorite ? "Убрать из избранного" : "В избранное";
+  const slot = els.btnSelectionFav.querySelector("[data-icon]");
+  if (slot) slot.innerHTML = icon(allFavorite ? "heart" : "heartOutline");
+  els.btnSelectionDelete.title = `Удалить выбранные треки (${count})`;
 }
 
 /** Toggle the "playing" indicators on existing rows without re-rendering. */
@@ -415,6 +511,113 @@ export function updateAutoRefreshUI(enabled) {
   els.switchAutoRefresh.checked = Boolean(enabled);
 }
 
+export function updateNormalizeUI(enabled) {
+  els.switchNormalize.checked = Boolean(enabled);
+}
+
+export function updateExplorerUI(enabled) {
+  els.switchExplorer.checked = Boolean(enabled);
+}
+
+export function updateSettingsVersion(version) {
+  if (version) els.settingsVersion.textContent = String(version);
+}
+
+/** Status line under the update/data buttons ("Проверяем…", result, error). */
+export function setUpdateStatus(text, type = "info") {
+  els.updateStatus.hidden = !text;
+  els.updateStatus.textContent = text || "";
+  els.updateStatus.classList.toggle("is-error", type === "error");
+  els.updateStatus.classList.toggle("is-success", type === "success");
+}
+
+export function setUpdateBusy(busy) {
+  els.btnCheckUpdates.disabled = Boolean(busy);
+  els.btnCheckUpdates.classList.toggle("is-spinning", Boolean(busy));
+}
+
+/* --------------------------------------------------------------------------
+   Queue panel
+   -------------------------------------------------------------------------- */
+
+function queueRowTemplate(track) {
+  const title = escapeHtml(track.title || "Без названия");
+  const artist = escapeHtml(track.artist || "Неизвестный исполнитель");
+  const cover = track.cover
+    ? `<img src="${track.cover}" alt="" loading="lazy" decoding="async" draggable="false" />`
+    : `<span class="cover-fallback">${icon("note")}</span>`;
+  return `<div class="queue-row" data-queue-id="${escapeHtml(track.id)}">
+    <button class="queue-row__main" type="button" data-queue-play="${escapeHtml(track.id)}" title="Воспроизвести сейчас">
+      <span class="queue-row__cover">${cover}</span>
+      <span class="queue-row__text">
+        <span class="queue-row__title">${title}</span>
+        <span class="queue-row__artist">${artist}</span>
+      </span>
+    </button>
+    <button class="queue-row__remove" type="button" data-queue-remove="${escapeHtml(track.id)}" title="Убрать из очереди" aria-label="Убрать «${title}» из очереди">
+      ${icon("close")}
+    </button>
+  </div>`;
+}
+
+/** Render the play queue popover and its badge on the player button. */
+export function renderQueue(tracks) {
+  const count = tracks.length;
+  els.queueBadge.hidden = count === 0;
+  els.queueBadge.textContent = count > 99 ? "99+" : String(count);
+  els.btnQueue.title = count > 0 ? `Очередь воспроизведения (${count})` : "Очередь воспроизведения";
+  els.btnQueueClear.disabled = count === 0;
+  els.queueSubtitle.textContent =
+    count > 0
+      ? `${count} ${count === 1 ? "трек" : count >= 2 && count <= 4 ? "трека" : "треков"} · следующими`
+      : "Очередь пуста";
+  if (count === 0) {
+    els.queueList.innerHTML = `<div class="queue-empty">
+      <span class="queue-empty__icon">${icon("queue")}</span>
+      <div class="queue-empty__title">Очередь пуста</div>
+      <div class="queue-empty__text">Нажмите правой кнопкой по треку и выберите «Играть следующим» или «Добавить в очередь».</div>
+    </div>`;
+    return;
+  }
+  els.queueList.innerHTML = tracks.map(queueRowTemplate).join("");
+}
+
+export function setQueueOpen(open) {
+  els.queuePanel.hidden = !open;
+  els.btnQueue.classList.toggle("is-active", Boolean(open));
+  els.btnQueue.setAttribute("aria-pressed", String(Boolean(open)));
+}
+
+/* --------------------------------------------------------------------------
+   Statistics dialog
+   -------------------------------------------------------------------------- */
+
+export function setStatsOpen(open) {
+  els.statsOverlay.hidden = !open;
+  els.btnStats.classList.toggle("is-active", Boolean(open));
+  els.btnStats.setAttribute("aria-expanded", String(Boolean(open)));
+}
+
+export function updateStatsControls({ tab, period }) {
+  els.statsTabs.querySelectorAll("[data-stats-tab]").forEach((button) => {
+    const active = button.dataset.statsTab === tab;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  els.statsPeriods.querySelectorAll("[data-stats-period]").forEach((button) => {
+    button.classList.toggle("is-active", button.dataset.statsPeriod === period);
+  });
+}
+
+export function renderStatsBody(html) {
+  els.statsBody.innerHTML = html;
+  els.statsBody.scrollTop = 0;
+}
+
+export function setDropOverlayVisible(visible) {
+  els.dropOverlay.hidden = !visible;
+}
+
 /**
  * Reflect sleep-timer state in the settings panel and on the Settings pill.
  * `mode` is "off" | "15" | "30" | "60" | "end".
@@ -465,6 +668,92 @@ export function updateAccentUI(accent) {
 export function setEqButtonActive(active) {
   els.btnEq.classList.toggle("is-active", active);
   els.btnEq.setAttribute("aria-pressed", String(active));
+}
+
+/* --------------------------------------------------------------------------
+   Track context menu + confirmation dialog
+   -------------------------------------------------------------------------- */
+
+/** Show the track context menu at viewport coordinates, clamped to the window. */
+export function showTrackMenu(x, y) {
+  const menu = els.trackMenu;
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const margin = 8;
+  const left = clamp(Number(x) || 0, margin, Math.max(margin, window.innerWidth - rect.width - margin));
+  const top = clamp(Number(y) || 0, margin, Math.max(margin, window.innerHeight - rect.height - margin));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+export function hideTrackMenu() {
+  els.trackMenu.hidden = true;
+}
+
+/** Focus a context-menu item by index (wraps around, skips hidden items). */
+function visibleTrackMenuItems() {
+  return [...els.trackMenu.querySelectorAll('[role="menuitem"]')].filter(
+    (item) => !item.hidden,
+  );
+}
+
+export function focusTrackMenuItem(index = 0) {
+  const items = visibleTrackMenuItems();
+  if (items.length === 0) return;
+  items[((index % items.length) + items.length) % items.length].focus();
+}
+
+/** Return the index of the currently focused context-menu item, or -1. */
+export function focusedTrackMenuItemIndex() {
+  return visibleTrackMenuItems().indexOf(document.activeElement);
+}
+
+/**
+ * Adapt the track context menu to the current selection:
+ * `canReveal` hides "Показать в проводнике" for multi-track actions,
+ * `allFavorite` swaps the favourite label/icon and `deleteCount` sets the
+ * delete label.
+ */
+export function prepareTrackMenu({ canReveal = true, allFavorite = false, deleteCount = 1 } = {}) {
+  const reveal = els.trackMenu.querySelector('[data-track-action="reveal"]');
+  if (reveal) reveal.hidden = !canReveal;
+  els.trackMenuFavLabel.textContent = allFavorite ? "Убрать из избранного" : "В избранное";
+  const favIcon = els.trackMenu.querySelector('[data-track-action="favorite"] [data-icon]');
+  if (favIcon) favIcon.innerHTML = icon(allFavorite ? "heart" : "heartOutline");
+  els.trackMenuDeleteLabel.textContent =
+    deleteCount > 1 ? `Удалить выбранные (${deleteCount})` : "Удалить трек";
+}
+
+let confirmLabelText = "Удалить";
+let confirmBusyText = "Удаление…";
+
+export function openConfirmDialog({
+  title,
+  text,
+  path = "",
+  confirmLabel = "Удалить",
+  busyLabel = "Удаление…",
+}) {
+  confirmLabelText = confirmLabel;
+  confirmBusyText = busyLabel;
+  els.confirmTitle.textContent = title;
+  els.confirmText.textContent = text;
+  els.confirmPath.textContent = path;
+  els.confirmPath.hidden = !path;
+  setConfirmBusy(false);
+  els.confirmDialog.hidden = false;
+  els.btnConfirmCancel.focus();
+}
+
+export function closeConfirmDialog() {
+  els.confirmDialog.hidden = true;
+  setConfirmBusy(false);
+}
+
+export function setConfirmBusy(busy) {
+  els.btnConfirmCancel.disabled = busy;
+  els.btnConfirmOk.disabled = busy;
+  els.btnConfirmOk.textContent = busy ? confirmBusyText : confirmLabelText;
 }
 
 /* --------------------------------------------------------------------------

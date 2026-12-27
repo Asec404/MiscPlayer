@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="css/base.css" />
     <link rel="stylesheet" href="css/layout.css" />
     <link rel="stylesheet" href="css/components.css" />
+    <link rel="stylesheet" href="css/stats.css" />
   </head>
   <body>
     <!-- Custom resize handles for the undecorated (frameless) window -->
@@ -37,6 +38,10 @@
           <button class="titlebar__pill" id="btnPin" type="button" title="Поверх всех окон" aria-label="Поверх всех окон" aria-pressed="false">
             <span class="titlebar__pill-icon" data-icon="pin"></span>
             <span class="titlebar__pill-label">Поверх</span>
+          </button>
+          <button class="titlebar__pill" id="btnStats" type="button" title="История и статистика" aria-label="История и статистика" aria-haspopup="dialog" aria-controls="statsOverlay">
+            <span class="titlebar__pill-icon" data-icon="chart"></span>
+            <span class="titlebar__pill-label">Статистика</span>
           </button>
           <button class="titlebar__pill" id="btnSettings" type="button" title="Настройки" aria-label="Настройки" aria-expanded="false" aria-controls="settingsPanel">
             <span class="titlebar__pill-icon" data-icon="settings"></span>
@@ -76,7 +81,7 @@
             class="search__input"
             id="searchInput"
             type="text"
-            placeholder="Поиск по названию или исполнителю…"
+            placeholder="Поиск по названию, исполнителю, файлу…"
             autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
@@ -111,6 +116,13 @@
             </button>
           </div>
           <div class="list-toolbar__right">
+            <button class="icon-btn" id="btnRevealCurrent" type="button" title="К текущему треку" aria-label="К текущему треку" hidden>
+              <span data-icon="locate"></span>
+            </button>
+            <button class="btn btn--ghost btn--sm" id="btnExportM3u" type="button" title="Экспортировать видимый список треков в плейлист M3U8" hidden>
+              <span data-icon="download"></span>
+              <span>M3U</span>
+            </button>
             <button class="btn btn--ghost btn--sm" id="btnResetOrder" type="button" title="Вернуть сортировку по алфавиту" hidden>
               <span data-icon="reset"></span>
               <span>Сбросить порядок</span>
@@ -119,13 +131,37 @@
           </div>
         </div>
 
+        <div class="selection-bar" id="selectionBar" hidden>
+          <span class="selection-bar__count" id="selectionCount">Выбрано: 0</span>
+          <div class="selection-bar__actions">
+            <button class="btn btn--ghost btn--sm" id="btnSelectionFav" type="button" title="Добавить выбранные треки в избранное">
+              <span data-icon="heartOutline"></span>
+              <span id="selectionFavLabel">В избранное</span>
+            </button>
+            <button class="btn btn--ghost btn--sm" id="btnSelectionQueue" type="button" title="Добавить выбранные треки в очередь">
+              <span data-icon="plus"></span>
+              <span>В очередь</span>
+            </button>
+            <button class="btn btn--ghost btn--sm btn--danger-ghost" id="btnSelectionDelete" type="button" title="Удалить выбранные треки">
+              <span data-icon="trash"></span>
+              <span>Удалить</span>
+            </button>
+            <button class="icon-btn" id="btnSelectionClear" type="button" title="Снять выделение" aria-label="Снять выделение">
+              <span data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+
         <div class="list" id="list" hidden>
-          <div class="list__head" aria-hidden="true">
+          <div class="list__head">
             <span class="col-grip"></span>
             <span class="col-index">#</span>
-            <span class="col-title">Название</span>
-            <span class="col-album">Альбом</span>
-            <span class="col-duration">Длительность</span>
+            <div class="col-title list__sort-group">
+              <button class="list__sort" type="button" data-sort="title" title="Сортировать по названию">Название</button>
+              <button class="list__sort list__sort--sub" type="button" data-sort="artist" title="Сортировать по исполнителю">Исполнитель</button>
+            </div>
+            <button class="list__sort col-album" type="button" data-sort="album" title="Сортировать по альбому">Альбом</button>
+            <button class="list__sort col-duration" type="button" data-sort="duration" title="Сортировать по длительности">Длительность</button>
             <span class="col-fav"></span>
           </div>
           <div class="list__body" id="trackList" role="list"></div>
@@ -139,7 +175,7 @@
         <div class="settings-panel__head">
           <div>
             <div class="settings-panel__title">Настройки</div>
-            <div class="settings-panel__subtitle">MiscPlayer 0.2.0</div>
+            <div class="settings-panel__subtitle">MiscPlayer <span id="settingsVersion">0.3.0</span></div>
           </div>
           <button class="icon-btn" id="btnSettingsClose" type="button" title="Закрыть настройки" aria-label="Закрыть настройки">
             <span data-icon="close"></span>
@@ -167,6 +203,45 @@
               <span class="switch__track" aria-hidden="true"></span>
             </span>
           </label>
+          <label class="setting" for="switchNormalize">
+            <span class="setting__text">
+              <span class="setting__title">Нормализация громкости</span>
+              <span class="setting__desc">Выравнивать громкость треков по тегам ReplayGain</span>
+            </span>
+            <span class="switch">
+              <input class="switch__input" id="switchNormalize" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section__label">Проводник Windows</div>
+          <label class="setting" for="switchExplorer">
+            <span class="setting__text">
+              <span class="setting__title">Открыть в MiscPlayer</span>
+              <span class="setting__desc">Пункт контекстного меню для папок и аудиофайлов</span>
+            </span>
+            <span class="switch">
+              <input class="switch__input" id="switchExplorer" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section__label">Обновления и данные</div>
+          <div class="settings-actions">
+            <button class="btn btn--ghost btn--sm" id="btnCheckUpdates" type="button" title="Проверить наличие новой версии на GitHub">
+              <span data-icon="cloud"></span>
+              <span>Проверить обновления</span>
+            </button>
+            <button class="btn btn--ghost btn--sm" id="btnOpenDataFolder" type="button" title="Открыть папку с настройками, историей и кэшем">
+              <span data-icon="folder"></span>
+              <span>Открыть папку данных</span>
+            </button>
+          </div>
+          <div class="settings-hint" id="updateStatus" hidden></div>
         </div>
 
         <div class="settings-section">
@@ -200,6 +275,25 @@
         </div>
         <div class="eq-presets" id="eqPresets" role="group" aria-label="Пресеты эквалайзера"></div>
         <div class="eq-bands" id="eqBands"></div>
+      </aside>
+
+      <!-- Play queue popover (anchored above the player bar, right side) -->
+      <aside class="queue-panel" id="queuePanel" aria-label="Очередь воспроизведения" hidden>
+        <div class="queue-panel__head">
+          <div>
+            <div class="queue-panel__title">Очередь</div>
+            <div class="queue-panel__subtitle" id="queueSubtitle">Очередь пуста</div>
+          </div>
+          <div class="queue-panel__actions">
+            <button class="icon-btn" id="btnQueueClear" type="button" title="Очистить очередь" aria-label="Очистить очередь">
+              <span data-icon="trash"></span>
+            </button>
+            <button class="icon-btn" id="btnQueueClose" type="button" title="Закрыть очередь" aria-label="Закрыть очередь">
+              <span data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+        <div class="queue-panel__list" id="queueList"></div>
       </aside>
 
       <!-- Bottom player bar -->
@@ -254,6 +348,10 @@
 
         <div class="player__side">
           <canvas class="visualizer" id="visualizer" aria-hidden="true"></canvas>
+          <button class="icon-btn queue-btn" id="btnQueue" type="button" title="Очередь воспроизведения" aria-label="Очередь воспроизведения" aria-pressed="false" aria-controls="queuePanel">
+            <span data-icon="queue"></span>
+            <span class="queue-btn__badge" id="queueBadge" hidden>0</span>
+          </button>
           <button class="icon-btn" id="btnEq" type="button" title="Эквалайзер" aria-label="Эквалайзер" aria-pressed="false">
             <span data-icon="eq"></span>
           </button>
@@ -271,6 +369,97 @@
     </div>
 
     <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+    <!-- Track context menu (right-click or ContextMenu key on a track row) -->
+    <div class="context-menu" id="trackMenu" role="menu" aria-label="Действия с треком" hidden>
+      <button class="context-menu__item" type="button" role="menuitem" data-track-action="reveal" tabindex="-1">
+        <span class="context-menu__icon" data-icon="folder"></span>
+        <span>Показать в проводнике</span>
+      </button>
+      <button class="context-menu__item" type="button" role="menuitem" data-track-action="play-next" tabindex="-1">
+        <span class="context-menu__icon" data-icon="next"></span>
+        <span>Играть следующим</span>
+      </button>
+      <button class="context-menu__item" type="button" role="menuitem" data-track-action="queue-add" tabindex="-1">
+        <span class="context-menu__icon" data-icon="plus"></span>
+        <span>Добавить в очередь</span>
+      </button>
+      <button class="context-menu__item" type="button" role="menuitem" data-track-action="favorite" tabindex="-1">
+        <span class="context-menu__icon" data-icon="heartOutline"></span>
+        <span id="trackMenuFavLabel">В избранное</span>
+      </button>
+      <button class="context-menu__item context-menu__item--danger" type="button" role="menuitem" data-track-action="delete" tabindex="-1">
+        <span class="context-menu__icon" data-icon="trash"></span>
+        <span id="trackMenuDeleteLabel">Удалить трек</span>
+      </button>
+    </div>
+
+    <!-- Confirmation dialog for destructive actions -->
+    <div class="modal" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText" hidden>
+      <div class="modal__card">
+        <div class="modal__head">
+          <span class="modal__icon" data-icon="alert"></span>
+          <div class="modal__body">
+            <h2 class="modal__title" id="confirmTitle">Удалить трек?</h2>
+            <p class="modal__text" id="confirmText"></p>
+          </div>
+        </div>
+        <div class="modal__path" id="confirmPath"></div>
+        <div class="modal__actions">
+          <button class="btn btn--ghost" id="btnConfirmCancel" type="button">Отмена</button>
+          <button class="btn btn--danger" id="btnConfirmOk" type="button">Удалить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Listening history and statistics dialog -->
+    <div class="stats-overlay" id="statsOverlay" role="dialog" aria-modal="true" aria-labelledby="statsTitle" hidden>
+      <div class="stats-panel" id="statsPanel">
+        <div class="stats-panel__head">
+          <div class="stats-panel__heading">
+            <span class="stats-panel__icon" data-icon="chart"></span>
+            <div>
+              <h2 class="stats-panel__title" id="statsTitle">История и статистика</h2>
+              <div class="stats-panel__subtitle" id="statsSubtitle">Прослушивания сохраняются локально на этом компьютере</div>
+            </div>
+          </div>
+          <div class="stats-panel__head-actions">
+            <button class="btn btn--ghost btn--sm" id="btnClearHistory" type="button" title="Очистить историю прослушиваний">
+              <span data-icon="trash"></span>
+              <span>Очистить историю</span>
+            </button>
+            <button class="icon-btn" id="btnStatsClose" type="button" title="Закрыть" aria-label="Закрыть статистику">
+              <span data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+        <div class="stats-panel__toolbar">
+          <div class="segmented" id="statsTabs" role="tablist" aria-label="Раздел статистики">
+            <button class="segmented__btn is-active" type="button" data-stats-tab="overview" role="tab" aria-selected="true">
+              <span>Обзор</span>
+            </button>
+            <button class="segmented__btn" type="button" data-stats-tab="history" role="tab" aria-selected="false">
+              <span>История</span>
+            </button>
+          </div>
+          <div class="stats-periods" id="statsPeriods" role="group" aria-label="Период">
+            <button class="eq-preset" type="button" data-stats-period="7">7 дней</button>
+            <button class="eq-preset is-active" type="button" data-stats-period="30">30 дней</button>
+            <button class="eq-preset" type="button" data-stats-period="all">Всё время</button>
+          </div>
+        </div>
+        <div class="stats-panel__body" id="statsBody"></div>
+      </div>
+    </div>
+
+    <!-- Overlay shown while a folder/file is dragged over the window -->
+    <div class="drop-overlay" id="dropOverlay" aria-hidden="true" hidden>
+      <div class="drop-overlay__card">
+        <span class="drop-overlay__icon" data-icon="folder"></span>
+        <div class="drop-overlay__title">Отпустите, чтобы открыть</div>
+        <div class="drop-overlay__text">Папка станет библиотекой, аудиофайл сразу начнёт играть</div>
+      </div>
+    </div>
 
     <audio id="audio" preload="metadata" crossorigin="anonymous"></audio>
 

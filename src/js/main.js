@@ -9,6 +9,7 @@ import { AudioEngine, EQ_PRESETS } from "./engine.js";
 import { EqualizerUI } from "./equalizer.js";
 import { hydrateIcons } from "./icons.js";
 import { attachSlider, setSlider } from "./slider.js";
+import { computeStats, renderHistory, renderOverview } from "./stats.js";
 import * as ui from "./ui.js";
 import { clamp, debounce, formatTime, normalizeText, pluralRu, tracksLabel } from "./utils.js";
 import { Visualizer } from "./visualizer.js";
@@ -30,14 +31,26 @@ const DEFAULT_CONFIG = {
   compact: false,
   compactWidth: 400,
   autoRefresh: true,
+  windowX: null,
+  windowY: null,
+  windowWidth: 1180,
+  windowHeight: 760,
+  sortField: null,
+  sortDir: "asc",
+  normalizeVolume: false,
 };
 
 const REPEAT_ORDER = ["off", "all", "one"];
 const ACCENTS = ["emerald", "violet", "amber", "ice"];
+const SORT_FIELDS = ["title", "artist", "album", "duration"];
 const COMPACT_MIN_WIDTH = 360;
 const COMPACT_MAX_WIDTH = 720;
+const WINDOW_MIN_WIDTH = 820;
+const WINDOW_MIN_HEIGHT = 540;
+const WINDOW_MAX_SIZE = 10000;
 const SLEEP_FADE_MS = 4000;
 const SLEEP_MODES = ["off", "15", "30", "60", "end"];
+const HISTORY_MIN_SECONDS = 2;
 
 const state = {
   config: { ...DEFAULT_CONFIG, eqBands: [...DEFAULT_CONFIG.eqBands], trackOrder: [] },
@@ -56,6 +69,11 @@ const state = {
   skipped: 0,
   loading: false,
   sleepFade: 1,
+  selection: new Set(),
+  queue: [],
+  history: [],
+  statsTab: "overview",
+  statsPeriod: "30",
 };
 
 const audio = ui.els.audio;
@@ -70,8 +88,20 @@ let lastPeriodicSave = 0;
 let lastMediaDuration = 0;
 let applyingCompact = false;
 let settingsOpen = false;
+let queueOpen = false;
+let statsOpen = false;
 let sleepTimer = null;
 let autoRefreshRetry = 0;
+let autoRefreshSilentOnce = false;
+let contextTrackIds = [];
+let confirmAction = null;
+let confirmBusy = false;
+let confirmFocusId = null;
+let selectionAnchorId = null;
+let suppressRowClickUntil = 0;
+let historySession = null;
+let boundsSaveTimer = 0;
+let configLoaded = false;
 
 /* ==========================================================================
    Config persistence
@@ -188,7 +218,9 @@ function getVisibleTracks() {
     const track = state.tracks[index];
     if (state.filter === "favorites" && !state.favorites.has(track.id)) continue;
     if (tokens.length > 0) {
-      const haystack = normalizeText(`${track.title} ${track.artist} ${track.album || ""}`);
+      const haystack = normalizeText(
+        `${track.title || ""} ${track.artist || ""} ${track.album || ""} ${track.fileName || ""}`,
+      );
       if (!tokens.every((token) => haystack.includes(token))) continue;
     }
     result.push({ track, index });
@@ -196,7 +228,7 @@ function getVisibleTracks() {
   return result;
 }
 
-/** Drag-and-drop reordering is only allowed on the full library list. */
+/** Pointer drag-and-drop reordering is only allowed on the full library list. */
 function canReorderTracks() {
   return state.filter === "all" && state.query.trim() === "";
 }
@@ -226,15 +258,74 @@ function isAlphabeticalOrder() {
   return true;
 }
 
+/** Column comparator for the active sort field (ties fall back to artist/title). */
+function compareByField(field, a, b) {
+  const tieBreak = () =>
+    compareText(a.artist, b.artist) ||
+    compareText(a.title, b.title) ||
+    compareText(a.fileName, b.fileName);
+  switch (field) {
+    case "title":
+      return compareText(a.title, b.title) || tieBreak();
+    case "artist":
+      return compareText(a.artist, b.artist) || tieBreak();
+    case "album":
+      return compareText(a.album, b.album) || tieBreak();
+    case "duration": {
+      const left = Number.isFinite(a.duration) ? a.duration : 0;
+      const right = Number.isFinite(b.duration) ? b.duration : 0;
+      return left - right || tieBreak();
+    }
+    default:
+      return tieBreak();
+  }
+}
+
+/** Sort the library by a column (clicking the active column flips direction). */
+function applySort(field) {
+  if (!SORT_FIELDS.includes(field) || state.tracks.length === 0) return;
+  if (state.config.sortField === field) {
+    state.config.sortDir = state.config.sortDir === "desc" ? "asc" : "desc";
+  } else {
+    state.config.sortField = field;
+    state.config.sortDir = field === "duration" ? "desc" : "asc";
+  }
+  const direction = state.config.sortDir === "desc" ? -1 : 1;
+  const previousId = currentId();
+  state.tracks = [...state.tracks].sort(
+    (a, b) => direction * compareByField(field, a, b) || compareTracksAlphabetically(a, b),
+  );
+  commitTrackOrder(previousId);
+  saveConfigSoon();
+}
+
+/** Show/hide the "К текущему треку" and "M3U" buttons in the list toolbar. */
+function syncLibraryActionButtons() {
+  ui.setLibraryActionsVisible({
+    current: Boolean(currentId()) && state.tracks.length > 0,
+    exportable: state.tracks.length > 0,
+  });
+}
+
 function renderLibrary({ preserveScroll = false } = {}) {
+  if (!ui.els.trackMenu.hidden) closeTrackMenu();
   const scrollTop = ui.els.list.scrollTop;
   const visible = getVisibleTracks();
+
+  // Selection only ever contains tracks that still exist in the library.
+  state.selection = new Set(
+    [...state.selection].filter((id) => state.trackIndex.has(id)),
+  );
+  const selectedIds = state.selection;
+  const allFavorite =
+    selectedIds.size > 0 && [...selectedIds].every((id) => state.favorites.has(id));
 
   ui.renderTrackList({
     visible,
     currentId: currentId(),
     isPlaying: state.isPlaying,
     favorites: state.favorites,
+    selectedIds,
     reorderable: canReorderTracks(),
     empty: {
       loading: state.loading && state.tracks.length === 0,
@@ -246,7 +337,12 @@ function renderLibrary({ preserveScroll = false } = {}) {
     },
   });
 
-  ui.setResetOrderVisible(state.tracks.length > 1 && !isAlphabeticalOrder());
+  ui.setResetOrderVisible(
+    state.tracks.length > 1 && (state.config.sortField != null || !isAlphabeticalOrder()),
+  );
+  syncLibraryActionButtons();
+  ui.updateSortUI(state.config.sortField, state.config.sortDir);
+  ui.updateSelectionUI({ count: selectedIds.size, allFavorite });
   if (preserveScroll) ui.els.list.scrollTop = scrollTop;
   ui.updateCounts(state.tracks.length, state.favorites.size);
 }
@@ -280,6 +376,9 @@ function moveTrack(dragId, targetId, after) {
   if (from < insertAt) insertAt -= 1;
   insertAt = clamp(insertAt, 0, state.tracks.length);
   state.tracks.splice(insertAt, 0, moved);
+  // Manual dragging produces a custom order, so the column sort indicator is cleared.
+  state.config.sortField = null;
+  state.config.sortDir = "asc";
   commitTrackOrder(previousId);
 }
 
@@ -287,9 +386,37 @@ function moveTrack(dragId, targetId, after) {
 function resetTrackOrder() {
   if (state.tracks.length < 2) return;
   const previousId = currentId();
+  state.config.sortField = null;
+  state.config.sortDir = "asc";
   state.tracks = [...state.tracks].sort(compareTracksAlphabetically);
   commitTrackOrder(previousId);
   ui.showToast("Порядок треков сброшен по алфавиту", "info");
+}
+
+/** Scroll the playing track into view (clearing filters/search when needed). */
+function revealCurrentTrack() {
+  const id = currentId();
+  if (!id) return;
+  let changed = false;
+  if (state.filter !== "all") {
+    state.filter = "all";
+    ui.setFilterUI("all");
+    changed = true;
+  }
+  if (state.query) {
+    state.query = "";
+    ui.els.searchInput.value = "";
+    ui.setSearchClearVisible(false);
+    changed = true;
+  }
+  if (changed) renderLibrary({ preserveScroll: false });
+  const row = [...ui.els.trackList.children].find((el) => el.dataset.id === id);
+  if (!row) return;
+  row.scrollIntoView({ block: "center", behavior: "smooth" });
+  row.classList.remove("is-flash");
+  void row.offsetWidth;
+  row.classList.add("is-flash");
+  row.focus({ preventScroll: true });
 }
 
 function updateLibraryChrome() {
@@ -319,6 +446,7 @@ function clearSearch({ focus = true } = {}) {
   ui.els.searchInput.value = "";
   ui.setSearchClearVisible(false);
   scheduleSearchRender.cancel();
+  if (state.selection.size > 0) clearSelection({ render: false });
   renderLibrary({ preserveScroll: false });
   if (focus) {
     ui.els.searchInput.focus();
@@ -330,6 +458,7 @@ function setFilter(filter) {
   const next = filter === "favorites" ? "favorites" : "all";
   if (state.filter === next) return;
   state.filter = next;
+  if (state.selection.size > 0) clearSelection({ render: false });
   ui.setFilterUI(next);
   renderLibrary({ preserveScroll: false });
   ui.els.list.scrollTop = 0;
@@ -338,6 +467,26 @@ function setFilter(filter) {
 /* ==========================================================================
    Audio graph settings: volume, equalizer, shuffle, repeat, accent
    ========================================================================== */
+
+/**
+ * Linear ReplayGain multiplier for a track (1 = untouched).
+ * Track/album gain raises or lowers the level; the peak value prevents
+ * clipping when the gain would push samples above full scale.
+ */
+function computeNormalization(track) {
+  if (!state.config.normalizeVolume || !track) return 1;
+  const hasGain = Number.isFinite(track.replayGain);
+  const hasPeak = Number.isFinite(track.replayPeak) && track.replayPeak > 0;
+  if (!hasGain && !hasPeak) return 1;
+  let factor = hasGain ? 10 ** (track.replayGain / 20) : 1;
+  if (hasPeak) factor = Math.min(factor, 1 / track.replayPeak);
+  if (!Number.isFinite(factor) || factor <= 0) return 1;
+  return clamp(factor, 0.05, 4);
+}
+
+function applyNormalization(track = currentTrack()) {
+  engine.setNormalization(computeNormalization(track));
+}
 
 function setVolume(volume, { persist = true, unmute = true } = {}) {
   const next = clamp(Number.isFinite(volume) ? volume : 0, 0, 1);
@@ -449,6 +598,7 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
   state.currentIndex = index;
 
   if (!same) {
+    finalizeHistorySession(false);
     duration = Number.isFinite(track.duration) && track.duration > 0 ? track.duration : 0;
     pendingSeek = startAt > 0 ? startAt : null;
     state.seeking = false;
@@ -459,6 +609,8 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
     audio.src = api.convertFileSrc(track.path);
     audio.load();
 
+    applyNormalization(track);
+    updateTrayTooltipFor(track);
     ui.updatePlayButtons(false);
     visualizer.setPlaying(false);
   } else if (startAt > 0) {
@@ -471,6 +623,7 @@ async function loadTrack(index, { autoplay = false, startAt = 0 } = {}) {
 
   ui.updateNowPlaying(track);
   ui.syncPlayingState(track.id, state.isPlaying);
+  syncLibraryActionButtons();
   if (!same) ui.updateProgress(pendingSeek ?? 0, effectiveDuration());
   ui.revealCurrent(track.id);
   syncMediaMetadata(track);
@@ -517,11 +670,28 @@ function refillShuffleBag(excludeIndex) {
   shuffleBag = bag;
 }
 
-/** Pick the next track index, honouring shuffle and repeat-off at the end. */
+/** Pop the next queued track id (if it still exists) and return its index. */
+function consumeQueueIndex() {
+  while (state.queue.length > 0) {
+    const id = state.queue.shift();
+    if (state.trackIndex.has(id)) {
+      renderQueue();
+      return state.trackIndex.get(id);
+    }
+  }
+  renderQueue();
+  return -1;
+}
+
+/** Pick the next track index, honouring the play queue, shuffle and repeat. */
 function pickNextIndex({ auto = false } = {}) {
   const count = state.tracks.length;
   if (count === 0) return -1;
   if (state.currentIndex < 0) return state.config.shuffle ? Math.floor(Math.random() * count) : 0;
+
+  // "Играть следующим" / "Добавить в очередь" always win over the normal order.
+  const queued = consumeQueueIndex();
+  if (queued >= 0) return queued;
 
   if (state.config.shuffle) {
     shuffleBag = shuffleBag.filter((i) => i >= 0 && i < count && i !== state.currentIndex);
@@ -612,6 +782,176 @@ async function handleRowActivate(index) {
   await loadTrack(index, { autoplay: true, startAt: 0 });
 }
 
+/* ==========================================================================
+   Play queue ("Играть следующим" / "Добавить в очередь")
+   ========================================================================== */
+
+function trackTitle(id) {
+  const index = state.trackIndex.get(id);
+  return index != null ? state.tracks[index]?.title || "Без названия" : "Без названия";
+}
+
+function validQueueIds(ids) {
+  return (Array.isArray(ids) ? ids : [ids]).filter((id) => state.trackIndex.has(id));
+}
+
+function renderQueue() {
+  const valid = state.queue.filter((id) => state.trackIndex.has(id));
+  if (valid.length !== state.queue.length) state.queue = valid;
+  ui.renderQueue(valid.map((id) => state.tracks[state.trackIndex.get(id)]).filter(Boolean));
+}
+
+function playNext(ids) {
+  const list = validQueueIds(ids);
+  if (list.length === 0) return;
+  state.queue = state.queue.filter((id) => !list.includes(id));
+  state.queue.unshift(...list);
+  renderQueue();
+  ui.showToast(
+    list.length === 1
+      ? `«${trackTitle(list[0])}» будет воспроизведён следующим`
+      : `Следующими будут воспроизведены выбранные треки (${list.length})`,
+    "info",
+  );
+}
+
+function addToQueue(ids) {
+  const list = validQueueIds(ids);
+  if (list.length === 0) return;
+  state.queue = state.queue.filter((id) => !list.includes(id));
+  state.queue.push(...list);
+  renderQueue();
+  ui.showToast(
+    list.length === 1
+      ? `«${trackTitle(list[0])}» добавлен в очередь`
+      : `Добавлено в очередь: ${list.length} ${pluralRu(list.length, "трек", "трека", "треков")}`,
+    "info",
+  );
+}
+
+function removeFromQueue(id) {
+  state.queue = state.queue.filter((item) => item !== id);
+  renderQueue();
+}
+
+function clearQueue() {
+  if (state.queue.length === 0) return;
+  state.queue = [];
+  renderQueue();
+  ui.showToast("Очередь очищена", "info");
+}
+
+async function playQueueItem(id) {
+  const index = state.trackIndex.get(id);
+  if (index == null) return;
+  removeFromQueue(id);
+  await loadTrack(index, { autoplay: true, startAt: 0 });
+}
+
+function setQueueOpen(open) {
+  const next = Boolean(open) && !state.config.compact;
+  queueOpen = next;
+  if (next) {
+    setSettingsOpen(false);
+    setEqOpen(false);
+    closeTrackMenu();
+  }
+  ui.setQueueOpen(next);
+}
+
+/* ==========================================================================
+   Tray tooltip
+   ========================================================================== */
+
+function updateTrayTooltipFor(track) {
+  if (!isTauri) return;
+  const text = track
+    ? `${track.title || "Без названия"}${track.artist ? ` — ${track.artist}` : ""}`
+    : null;
+  api.updateTrayTooltip(text).catch((err) => {
+    console.warn("update_tray_tooltip failed", err);
+  });
+}
+
+/* ==========================================================================
+   Listening history recording
+   ========================================================================== */
+
+/** Add the time played since the last sample (seeks are ignored). */
+function flushHistoryProgress() {
+  if (!historySession) return;
+  const now = audio.currentTime || 0;
+  const delta = now - historySession.lastTime;
+  if (delta > 0 && delta < 5) historySession.listened += delta;
+  historySession.lastTime = now;
+}
+
+/** Start a session for the playing track when none is active yet. */
+function ensureHistorySession() {
+  if (!isTauri || !state.isPlaying) return;
+  const track = currentTrack();
+  if (!track) return;
+  if (historySession && historySession.trackId === track.id) return;
+  finalizeHistorySession(false);
+  const session = {
+    trackId: track.id,
+    listened: 0,
+    lastTime: audio.currentTime || 0,
+    completed: false,
+    ready: null,
+  };
+  historySession = session;
+  session.ready = api
+    .historyStart({
+      trackId: track.id,
+      title: track.title || "Без названия",
+      artist: track.artist || "",
+      album: track.album || "",
+      duration: effectiveDuration(),
+    })
+    .then((entry) => (entry && Number.isFinite(Number(entry.id)) ? Number(entry.id) : null))
+    .catch((err) => {
+      console.warn("history_start failed", err);
+      return null;
+    });
+}
+
+/** Persist an in-progress session without ending it (used on pause). */
+function checkpointHistorySession() {
+  const session = historySession;
+  if (!session) return;
+  flushHistoryProgress();
+  if (session.listened < HISTORY_MIN_SECONDS && !session.completed) return;
+  const listened = session.listened;
+  session.ready
+    .then((id) => {
+      if (id == null) return null;
+      return api.historyFinish(id, listened, session.completed);
+    })
+    .catch((err) => console.warn("history_finish failed", err));
+}
+
+/** Finish the active session (very short ones are dropped by the backend). */
+function finalizeHistorySession(completed = false) {
+  const session = historySession;
+  if (!session) return null;
+  if (audio.dataset.trackId === session.trackId) flushHistoryProgress();
+  historySession = null;
+  if (completed) session.completed = true;
+  const listened = session.listened;
+  return session.ready
+    .then((id) => {
+      if (id == null) return null;
+      return api.historyFinish(id, listened, session.completed);
+    })
+    .then(() => {
+      if (statsOpen) void reloadHistory();
+    })
+    .catch((err) => {
+      console.warn("history_finish failed", err);
+    });
+}
+
 /* --------------------------------------------------------------------------
    <audio> element events
    -------------------------------------------------------------------------- */
@@ -646,6 +986,10 @@ function onDurationChange() {
 
 function onTimeUpdate() {
   if (state.seeking || !currentTrack()) return;
+  if (state.isPlaying) {
+    ensureHistorySession();
+    flushHistoryProgress();
+  }
   const position = audio.currentTime || 0;
   state.config.position = position;
   ui.updateProgress(position, effectiveDuration());
@@ -660,6 +1004,7 @@ function onTimeUpdate() {
 
 function onPlay() {
   state.isPlaying = true;
+  ensureHistorySession();
   ui.updatePlayButtons(true);
   ui.syncPlayingState(currentId(), true);
   visualizer.setPlaying(true);
@@ -669,6 +1014,7 @@ function onPlay() {
 
 function onPause() {
   state.isPlaying = false;
+  checkpointHistorySession();
   ui.updatePlayButtons(false);
   ui.syncPlayingState(currentId(), false);
   visualizer.setPlaying(false);
@@ -694,6 +1040,7 @@ function onAudioError() {
    ========================================================================== */
 
 function resetPlaybackState({ clearSaved = true } = {}) {
+  finalizeHistorySession(false);
   if (!audio.paused) audio.pause();
   audio.removeAttribute("src");
   audio.dataset.trackId = "";
@@ -708,10 +1055,13 @@ function resetPlaybackState({ clearSaved = true } = {}) {
   state.isPlaying = false;
   state.seeking = false;
   state.seekPreview = 0;
+  applyNormalization(null);
+  updateTrayTooltipFor(null);
 
   ui.updateNowPlaying(null);
   ui.updatePlayButtons(false);
   ui.syncPlayingState(null, false);
+  syncLibraryActionButtons();
   ui.updateProgress(0, 0);
   visualizer.setPlaying(false);
   syncMediaMetadata(null);
@@ -744,9 +1094,11 @@ function applyScanResult(result, { preservePlayback = false, restoreSession = fa
   // order (including newly discovered tracks appended at the end).
   state.config.trackOrder = state.tracks.map((track) => track.id);
 
-  // Favourites that no longer exist in the library are dropped.
+  // Favourites, queue entries and selection that no longer exist are dropped.
   state.favorites = new Set([...state.favorites].filter((id) => state.trackIndex.has(id)));
   state.config.favorites = [...state.favorites];
+  state.queue = state.queue.filter((id) => state.trackIndex.has(id));
+  state.selection = new Set([...state.selection].filter((id) => state.trackIndex.has(id)));
   shuffleBag = [];
 
   if (previousId && state.trackIndex.has(previousId)) {
@@ -769,6 +1121,7 @@ function applyScanResult(result, { preservePlayback = false, restoreSession = fa
   }
 
   renderLibrary({ preserveScroll: false });
+  renderQueue();
   updateLibraryChrome();
   if (restoreSession) ui.revealCurrent(currentId());
   saveConfigSoon();
@@ -805,7 +1158,7 @@ async function selectFolder() {
   }
 }
 
-async function refreshLibrary({ auto = false } = {}) {
+async function refreshLibrary({ auto = false, silent = false } = {}) {
   if (state.loading) return;
   const folder = state.config.musicFolder;
   if (!folder) {
@@ -818,7 +1171,9 @@ async function refreshLibrary({ auto = false } = {}) {
     const result = await api.scanFolder(folder);
     applyScanResult(result, { preservePlayback: true, restoreSession: false });
     if (auto) {
-      ui.showToast(`Библиотека обновлена автоматически: ${tracksLabel(result.tracks.length)}`, "info");
+      if (!silent) {
+        ui.showToast(`Библиотека обновлена автоматически: ${tracksLabel(result.tracks.length)}`, "info");
+      }
     } else {
       ui.showToast(`Библиотека обновлена: ${tracksLabel(result.tracks.length)}`, "success");
     }
@@ -841,7 +1196,9 @@ async function handleLibraryChanged() {
     autoRefreshRetry = window.setTimeout(() => void handleLibraryChanged(), 1500);
     return;
   }
-  await refreshLibrary({ auto: true });
+  const silent = autoRefreshSilentOnce;
+  autoRefreshSilentOnce = false;
+  await refreshLibrary({ auto: true, silent });
 }
 
 /**
@@ -884,6 +1241,351 @@ async function openTargetFromPath(path) {
 }
 
 /* ==========================================================================
+   Selection, track context menu, deletion and confirmation dialog
+   ========================================================================== */
+
+function focusTrackRow(id) {
+  if (!id) return;
+  for (const row of ui.els.trackList.children) {
+    if (row.dataset.id === id) {
+      row.focus();
+      return;
+    }
+  }
+}
+
+function clearSelection({ render = true } = {}) {
+  if (state.selection.size === 0) {
+    selectionAnchorId = null;
+    return;
+  }
+  state.selection = new Set();
+  selectionAnchorId = null;
+  if (render) renderLibrary({ preserveScroll: true });
+}
+
+/** Selected ids in library order. */
+function selectedIds() {
+  return state.tracks.filter((track) => state.selection.has(track.id)).map((track) => track.id);
+}
+
+function closeTrackMenu({ restoreFocus = false } = {}) {
+  const id = contextTrackIds[0] ?? null;
+  contextTrackIds = [];
+  ui.els.trackList
+    .querySelectorAll(".is-context-target")
+    .forEach((row) => row.classList.remove("is-context-target"));
+  if (ui.els.trackMenu.hidden) return;
+  ui.hideTrackMenu();
+  if (restoreFocus) focusTrackRow(id);
+}
+
+function openTrackMenuForRow(row, x, y) {
+  const id = row?.dataset.id;
+  if (!id || !state.trackIndex.has(id)) return;
+  setSettingsOpen(false);
+  setEqOpen(false);
+  setQueueOpen(false);
+  closeTrackMenu();
+  const ids =
+    state.selection.has(id) && state.selection.size > 1 ? selectedIds() : [id];
+  contextTrackIds = ids;
+  for (const rowEl of ui.els.trackList.children) {
+    if (ids.includes(rowEl.dataset.id)) rowEl.classList.add("is-context-target");
+  }
+  const allFavorite = ids.every((trackId) => state.favorites.has(trackId));
+  ui.prepareTrackMenu({ canReveal: ids.length === 1, allFavorite, deleteCount: ids.length });
+  ui.showTrackMenu(x, y);
+  ui.focusTrackMenuItem(0);
+}
+
+async function revealTrackById(id) {
+  const index = state.trackIndex.get(id);
+  const track = index != null ? state.tracks[index] : null;
+  if (!track) return;
+  try {
+    await api.revealTrack(track.path);
+  } catch (err) {
+    ui.showToast(errorText(err), "error");
+  }
+}
+
+function toggleFavoriteMany(ids, force) {
+  const valid = validQueueIds(ids);
+  if (valid.length === 0) return;
+  for (const id of valid) {
+    const shouldAdd =
+      typeof force === "boolean" ? force : !state.favorites.has(id);
+    if (shouldAdd) state.favorites.add(id);
+    else state.favorites.delete(id);
+  }
+  state.config.favorites = [...state.favorites];
+  renderLibrary({ preserveScroll: true });
+  saveConfigSoon();
+}
+
+function trackLabel(track) {
+  return track?.title || track?.fileName || "Без названия";
+}
+
+function openDeleteConfirm(ids) {
+  const list = (Array.isArray(ids) ? ids : [ids])
+    .map((id) => {
+      const index = state.trackIndex.get(id);
+      return index != null ? state.tracks[index] : null;
+    })
+    .filter(Boolean);
+  if (list.length === 0) return;
+  closeTrackMenu();
+  confirmFocusId = list[0].id;
+  confirmAction = { type: "delete-tracks", ids: list.map((track) => track.id) };
+  if (list.length === 1) {
+    const track = list[0];
+    ui.openConfirmDialog({
+      title: "Удалить трек?",
+      text: `Файл трека «${trackLabel(track)}» будет перемещён в корзину Windows и удалён из библиотеки:`,
+      path: track.path,
+      confirmLabel: "Удалить",
+      busyLabel: "Удаление…",
+    });
+  } else {
+    const names = list.slice(0, 6).map((track) => track.fileName || track.path);
+    const more = list.length - names.length;
+    ui.openConfirmDialog({
+      title: `Удалить выбранные треки (${list.length})?`,
+      text: `Файлы будут перемещены в корзину Windows и удалены из библиотеки:`,
+      path: `${names.join("\n")}${more > 0 ? `\n…и ещё ${more}` : ""}`,
+      confirmLabel: "Удалить",
+      busyLabel: "Удаление…",
+    });
+  }
+}
+
+function openClearHistoryConfirm() {
+  confirmFocusId = null;
+  confirmAction = { type: "clear-history" };
+  ui.openConfirmDialog({
+    title: "Очистить историю?",
+    text: "Все записи о прослушиваниях будут удалены. Это действие нельзя отменить.",
+    path: "",
+    confirmLabel: "Очистить",
+    busyLabel: "Очистка…",
+  });
+}
+
+function closeConfirmDialog({ restoreFocus = false } = {}) {
+  if (confirmBusy) return;
+  const focusId = confirmFocusId;
+  confirmFocusId = null;
+  confirmAction = null;
+  ui.closeConfirmDialog();
+  if (restoreFocus) focusTrackRow(focusId);
+}
+
+/**
+ * Remove deleted tracks from the in-memory library. When the playing track
+ * was deleted, its replacement (the next row, or the previous one at the end
+ * of the list) is loaded, continuing playback if it was playing.
+ */
+function removeTracksFromLibrary(ids, { deletedIndex, wasCurrent, wasPlaying }) {
+  const removeSet = new Set(ids);
+  const previousCurrentId = wasCurrent ? null : currentId();
+  state.tracks = state.tracks.filter((track) => !removeSet.has(track.id));
+  state.trackIndex = new Map(state.tracks.map((track, index) => [track.id, index]));
+  for (const id of removeSet) {
+    state.favorites.delete(id);
+  }
+  state.queue = state.queue.filter((id) => !removeSet.has(id));
+  state.selection = new Set([...state.selection].filter((id) => !removeSet.has(id)));
+  state.config.favorites = [...state.favorites];
+  state.config.trackOrder = state.tracks.map((track) => track.id);
+  shuffleBag = [];
+
+  if (wasCurrent) {
+    state.currentIndex = -1;
+    if (state.tracks.length > 0) {
+      const nextIndex = clamp(deletedIndex, 0, state.tracks.length - 1);
+      if (state.config.shuffle) refillShuffleBag(nextIndex);
+      void loadTrack(nextIndex, { autoplay: wasPlaying, startAt: 0 });
+    } else if (sleepTimer?.mode === "end") {
+      clearSleepTimer();
+    }
+  } else if (previousCurrentId && state.trackIndex.has(previousCurrentId)) {
+    state.currentIndex = state.trackIndex.get(previousCurrentId);
+    if (state.config.shuffle) refillShuffleBag(state.currentIndex);
+  } else {
+    state.currentIndex = -1;
+  }
+
+  renderLibrary({ preserveScroll: true });
+  renderQueue();
+  updateLibraryChrome();
+  saveConfigSoon();
+}
+
+async function confirmDeleteTracks() {
+  if (confirmBusy || confirmAction?.type !== "delete-tracks") return;
+  const ids = confirmAction.ids.filter((id) => state.trackIndex.has(id));
+  if (ids.length === 0) {
+    closeConfirmDialog();
+    return;
+  }
+  const tracks = ids
+    .map((id) => state.tracks[state.trackIndex.get(id)])
+    .filter(Boolean);
+  const indices = ids
+    .map((id) => state.trackIndex.get(id))
+    .filter((value) => value != null);
+  const deletedIndex = indices.length > 0 ? Math.min(...indices) : 0;
+  const current = currentId();
+  const wasCurrent = current != null && ids.includes(current);
+  const wasPlaying = wasCurrent && state.isPlaying;
+
+  confirmBusy = true;
+  ui.setConfirmBusy(true);
+  if (wasCurrent) {
+    // Release the <audio> file handle before the file is moved to the bin.
+    resetPlaybackState({ clearSaved: true });
+  }
+
+  const removed = [];
+  const failed = [];
+  for (const track of tracks) {
+    try {
+      await api.deleteTrack(track.path);
+      removed.push(track.id);
+    } catch (err) {
+      failed.push({ track, error: errorText(err) });
+    }
+  }
+
+  confirmBusy = false;
+  confirmAction = null;
+  ui.closeConfirmDialog();
+
+  if (removed.length > 0) {
+    // The library is updated locally right away; skip the toast for the watcher
+    // rescan that this deletion triggers, while still keeping it in sync.
+    if (state.config.autoRefresh) autoRefreshSilentOnce = true;
+    const currentRemoved = wasCurrent && removed.includes(current);
+    removeTracksFromLibrary(removed, {
+      deletedIndex,
+      wasCurrent: currentRemoved,
+      wasPlaying: currentRemoved && wasPlaying,
+    });
+    ui.showToast(
+      removed.length === 1
+        ? `Трек «${trackLabel(tracks.find((track) => track.id === removed[0]))}» удалён (перемещён в корзину)`
+        : `Удалено треков: ${removed.length} (перемещены в корзину)`,
+      "success",
+    );
+  }
+
+  if (failed.length > 0) {
+    const first = failed[0];
+    ui.showToast(
+      failed.length === 1
+        ? `Не удалось удалить трек «${trackLabel(first.track)}»: ${first.error}`
+        : `Не удалось удалить треков: ${failed.length}. ${first.error}`,
+      "error",
+    );
+    if (wasCurrent && !removed.includes(current)) {
+      // The current track could not be deleted: reload it in the player.
+      const currentIndex = state.trackIndex.get(current);
+      if (currentIndex != null) {
+        void loadTrack(currentIndex, { autoplay: wasPlaying, startAt: 0 });
+      }
+    }
+  }
+}
+
+async function confirmClearHistory() {
+  if (confirmBusy || confirmAction?.type !== "clear-history") return;
+  confirmBusy = true;
+  ui.setConfirmBusy(true);
+  try {
+    await api.clearHistory();
+    state.history = [];
+    confirmBusy = false;
+    confirmAction = null;
+    ui.closeConfirmDialog();
+    renderStats();
+    ui.showToast("История прослушиваний очищена", "success");
+  } catch (err) {
+    confirmBusy = false;
+    ui.setConfirmBusy(false);
+    ui.showToast(`Не удалось очистить историю: ${errorText(err)}`, "error");
+  }
+}
+
+function confirmCurrentAction() {
+  if (!confirmAction) return;
+  if (confirmAction.type === "delete-tracks") void confirmDeleteTracks();
+  else if (confirmAction.type === "clear-history") void confirmClearHistory();
+}
+
+/* ==========================================================================
+   Statistics dialog
+   ========================================================================== */
+
+async function reloadHistory() {
+  if (!isTauri) return;
+  try {
+    const entries = await api.getHistory();
+    state.history = Array.isArray(entries) ? entries : [];
+  } catch (err) {
+    console.warn("get_history failed", err);
+  }
+  if (statsOpen) renderStats();
+}
+
+function statsSubtitleText() {
+  const count = state.history.length;
+  if (count === 0) {
+    return "Прослушивания сохраняются локально на этом компьютере";
+  }
+  const total = state.history.reduce(
+    (sum, entry) => sum + (Number.isFinite(entry.listened) ? Math.max(0, entry.listened) : 0),
+    0,
+  );
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.round((total % 3600) / 60);
+  const timeText = hours > 0 ? `${hours} ч ${minutes} мин` : `${minutes} мин`;
+  return `Всего: ${count} ${pluralRu(count, "прослушивание", "прослушивания", "прослушиваний")} · ${timeText}`;
+}
+
+function renderStats() {
+  if (!statsOpen) return;
+  ui.updateStatsControls({ tab: state.statsTab, period: state.statsPeriod });
+  ui.els.statsSubtitle.textContent = statsSubtitleText();
+  if (state.statsTab === "history") {
+    ui.renderStatsBody(renderHistory(state.history, state.statsPeriod));
+    return;
+  }
+  const stats = computeStats(state.history, state.statsPeriod);
+  const libraryById = new Map(state.tracks.map((track) => [track.id, track]));
+  ui.renderStatsBody(renderOverview(stats, { libraryById }));
+}
+
+async function openStats(tab) {
+  if (state.config.compact) return;
+  setSettingsOpen(false);
+  setEqOpen(false);
+  setQueueOpen(false);
+  closeTrackMenu();
+  if (tab === "overview" || tab === "history") state.statsTab = tab;
+  statsOpen = true;
+  ui.setStatsOpen(true);
+  renderStats();
+  await reloadHistory();
+}
+
+function closeStats() {
+  if (!statsOpen) return;
+  statsOpen = false;
+  ui.setStatsOpen(false);
+}
+/* ==========================================================================
    Window actions
    ========================================================================== */
 
@@ -897,12 +1599,70 @@ async function hideWindowToTray() {
 }
 
 async function quitApplication() {
-  await flushSave();
+  flushHistoryProgress();
+  await Promise.all([finalizeHistorySession(false), flushSave()]);
   try {
     await api.quitApp();
   } catch (err) {
     console.error("quit_app failed", err);
   }
+}
+
+/* --------------------------------------------------------------------------
+   Remembering the normal window size and position
+   -------------------------------------------------------------------------- */
+
+/** Read the current normal-window bounds and store them in the config. */
+async function captureWindowBounds() {
+  const win = api.currentWindow();
+  if (!win || state.config.compact || applyingCompact) return false;
+  if (state.isFullscreen || state.isMaximized) return false;
+  try {
+    const [position, size, scale] = await Promise.all([
+      win.outerPosition(),
+      win.innerSize(),
+      win.scaleFactor(),
+    ]);
+    const factor = Math.max(Number(scale) || 1, 0.1);
+    const x = Math.round(Number(position?.x));
+    const y = Math.round(Number(position?.y));
+    const width = Math.round(Number(size?.width) / factor);
+    const height = Math.round(Number(size?.height) / factor);
+    if (![x, y, width, height].every(Number.isFinite)) return false;
+    const nextWidth = clamp(width, WINDOW_MIN_WIDTH, WINDOW_MAX_SIZE);
+    const nextHeight = clamp(height, WINDOW_MIN_HEIGHT, WINDOW_MAX_SIZE);
+    const changed =
+      state.config.windowX !== x ||
+      state.config.windowY !== y ||
+      state.config.windowWidth !== nextWidth ||
+      state.config.windowHeight !== nextHeight;
+    state.config.windowX = x;
+    state.config.windowY = y;
+    state.config.windowWidth = nextWidth;
+    state.config.windowHeight = nextHeight;
+    return changed;
+  } catch (err) {
+    console.warn("captureWindowBounds failed", err);
+    return false;
+  }
+}
+
+/** Debounced bounds capture for move/resize events. */
+function scheduleSaveWindowBounds() {
+  if (!configLoaded) return;
+  if (state.config.compact || applyingCompact || state.isFullscreen) return;
+  window.clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = window.setTimeout(async () => {
+    boundsSaveTimer = 0;
+    if (await captureWindowBounds()) saveConfigSoon();
+  }, 450);
+}
+
+/** Capture bounds right away (before switching into compact mode). */
+async function saveWindowBoundsNow() {
+  window.clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = 0;
+  if (await captureWindowBounds()) saveConfigSoon();
 }
 
 async function togglePin() {
@@ -970,7 +1730,14 @@ async function applyCompact(compact) {
   try {
     // Fullscreen and the compact mini player are mutually exclusive.
     if (compact && state.isFullscreen) await setFullscreen(false);
-    if (compact) setSettingsOpen(false);
+    if (compact) {
+      await saveWindowBoundsNow();
+      setSettingsOpen(false);
+      setEqOpen(false);
+      setQueueOpen(false);
+      closeStats();
+      closeTrackMenu();
+    }
     const updated = await api.setCompactMode(compact);
     state.config.compact = Boolean(updated?.compact ?? compact);
     const width = Number(updated?.compactWidth);
@@ -1053,9 +1820,17 @@ async function handlePlayerAction(action) {
 function setSettingsOpen(open) {
   if (open && state.config.compact) return;
   settingsOpen = Boolean(open);
-  if (settingsOpen) setEqOpen(false);
+  if (settingsOpen) {
+    closeTrackMenu();
+    setEqOpen(false);
+    setQueueOpen(false);
+    ui.setUpdateStatus("");
+  }
   ui.setSettingsOpen(settingsOpen);
-  if (settingsOpen) void syncAutostartFromOS();
+  if (settingsOpen) {
+    void syncAutostartFromOS();
+    void syncExplorerFromOS();
+  }
 }
 
 async function syncAutostartFromOS() {
@@ -1077,6 +1852,137 @@ async function changeAutostart(enabled) {
   } catch (err) {
     ui.showToast(errorText(err), "error");
     void syncAutostartFromOS();
+  }
+}
+
+async function syncExplorerFromOS() {
+  if (!isTauri) return;
+  try {
+    const enabled = await api.getExplorerIntegration();
+    ui.updateExplorerUI(Boolean(enabled));
+  } catch (err) {
+    console.warn("get_explorer_integration failed", err);
+  }
+}
+
+async function changeExplorerIntegration(enabled) {
+  if (!isTauri) return;
+  ui.els.switchExplorer.disabled = true;
+  try {
+    const actual = Boolean(await api.setExplorerIntegration(enabled));
+    ui.updateExplorerUI(actual);
+    ui.showToast(
+      actual
+        ? "Пункт «Открыть в MiscPlayer» добавлен в меню Проводника"
+        : "Пункт «Открыть в MiscPlayer» убран из меню Проводника",
+      "success",
+    );
+  } catch (err) {
+    ui.showToast(errorText(err), "error");
+    void syncExplorerFromOS();
+  } finally {
+    ui.els.switchExplorer.disabled = false;
+  }
+}
+
+function changeNormalization(enabled) {
+  state.config.normalizeVolume = Boolean(enabled);
+  ui.updateNormalizeUI(state.config.normalizeVolume);
+  applyNormalization(currentTrack());
+  saveConfigSoon();
+  if (state.config.normalizeVolume) {
+    const track = currentTrack();
+    const tagged = track && (Number.isFinite(track.replayGain) || Number.isFinite(track.replayPeak));
+    ui.showToast(
+      tagged
+        ? "Нормализация громкости включена"
+        : "Нормализация громкости включена: у текущего трека нет тегов ReplayGain",
+      "info",
+    );
+  }
+}
+
+let updateCheckBusy = false;
+
+async function checkForUpdates() {
+  if (!isTauri || updateCheckBusy) return;
+  updateCheckBusy = true;
+  ui.setUpdateBusy(true);
+  ui.setUpdateStatus("Проверяем обновления…");
+  try {
+    const info = await api.checkForUpdates();
+    const latest = info?.latestVersion || "";
+    const current = info?.currentVersion || "";
+    if (info?.hasUpdate) {
+      ui.setUpdateStatus(
+        `Доступна версия ${latest} (у вас ${current}). Открываем страницу релиза…`,
+        "success",
+      );
+      ui.showToast(`Доступна новая версия MiscPlayer ${latest}`, "success");
+      if (info.url) {
+        try {
+          await api.openExternalUrl(info.url);
+        } catch (err) {
+          ui.setUpdateStatus(`Доступна версия ${latest}, но не удалось открыть ссылку: ${errorText(err)}`, "error");
+        }
+      }
+    } else {
+      ui.setUpdateStatus(`У вас последняя версия (${current || latest})`, "success");
+      ui.showToast("Обновлений нет — установлена последняя версия", "info");
+    }
+  } catch (err) {
+    ui.setUpdateStatus(errorText(err), "error");
+    ui.showToast(errorText(err), "error");
+  } finally {
+    updateCheckBusy = false;
+    ui.setUpdateBusy(false);
+  }
+}
+
+async function openDataFolder() {
+  if (!isTauri) return;
+  try {
+    await api.openDataFolder();
+  } catch (err) {
+    ui.showToast(errorText(err), "error");
+  }
+}
+
+/** Export the currently visible tracks (filter/search applied) to an M3U8 file. */
+async function exportPlaylist() {
+  if (!isTauri) return;
+  const visible = getVisibleTracks().map(({ track }) => track);
+  if (visible.length === 0) {
+    ui.showToast("Нет треков для экспорта", "info");
+    return;
+  }
+  const folderName = (state.folder || "MiscPlayer").split(/[\\/]/).filter(Boolean).pop() || "MiscPlayer";
+  let path = null;
+  try {
+    path = await api.saveFileDialog({
+      title: "Сохранить плейлист",
+      defaultPath: `${folderName}.m3u8`,
+      filters: [{ name: "Плейлист M3U8", extensions: ["m3u8", "m3u"] }],
+    });
+  } catch (err) {
+    ui.showToast(`Не удалось открыть диалог сохранения: ${errorText(err)}`, "error");
+    return;
+  }
+  if (!path) return;
+  const payload = visible.map((track) => ({
+    path: track.path,
+    title: track.title || "",
+    artist: track.artist || "",
+    duration: Number.isFinite(track.duration) ? track.duration : 0,
+  }));
+  try {
+    await api.exportM3u(String(path), payload);
+    ui.showToast(
+      `Плейлист сохранён: ${visible.length} ${pluralRu(visible.length, "трек", "трека", "треков")}`,
+      "success",
+    );
+  } catch (err) {
+    ui.showToast(`Не удалось сохранить плейлист: ${errorText(err)}`, "error");
   }
 }
 
@@ -1169,6 +2075,11 @@ function armSleepTimer(mode) {
 
 function setEqOpen(open) {
   if (!eqUI) return;
+  if (open) {
+    setSettingsOpen(false);
+    setQueueOpen(false);
+    closeTrackMenu();
+  }
   if (open) eqUI.open();
   else eqUI.close();
   ui.setEqButtonActive(open);
@@ -1254,6 +2165,42 @@ function onGlobalKeydown(event) {
       target.tagName === "SELECT" ||
       target.isContentEditable);
 
+  // The confirmation dialog is modal: block global shortcuts, keep Tab
+  // inside the two buttons, Escape cancels.
+  if (!ui.els.confirmDialog.hidden) {
+    if (event.code === "Escape" && !confirmBusy) {
+      event.preventDefault();
+      closeConfirmDialog({ restoreFocus: true });
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      const next =
+        document.activeElement === ui.els.btnConfirmOk
+          ? ui.els.btnConfirmCancel
+          : ui.els.btnConfirmOk;
+      if (!next.disabled) next.focus();
+    }
+    return;
+  }
+
+  // The statistics dialog is modal as well: Escape closes it, all player
+  // shortcuts are blocked while it is open.
+  if (statsOpen) {
+    if (event.code === "Escape") {
+      event.preventDefault();
+      closeStats();
+    }
+    return;
+  }
+
+  // The track context menu handles its own keys; Escape closes it.
+  if (!ui.els.trackMenu.hidden) {
+    if (event.code === "Escape") {
+      event.preventDefault();
+      closeTrackMenu({ restoreFocus: true });
+    }
+    return;
+  }
+
   // F11 toggles fullscreen from anywhere (even while typing).
   if (event.code === "F11") {
     event.preventDefault();
@@ -1266,6 +2213,11 @@ function onGlobalKeydown(event) {
     if (settingsOpen) {
       event.preventDefault();
       setSettingsOpen(false);
+      return;
+    }
+    if (queueOpen) {
+      event.preventDefault();
+      setQueueOpen(false);
       return;
     }
   }
@@ -1307,7 +2259,9 @@ function onGlobalKeydown(event) {
       break;
     case "Escape":
       if (settingsOpen) setSettingsOpen(false);
+      else if (queueOpen) setQueueOpen(false);
       else if (eqUI?.isOpen) setEqOpen(false);
+      else if (state.selection.size > 0) clearSelection();
       else if (state.isFullscreen) void setFullscreen(false);
       break;
     default:
@@ -1316,16 +2270,21 @@ function onGlobalKeydown(event) {
 }
 
 /* --------------------------------------------------------------------------
-   Track list drag-and-drop reordering
+   Track list drag-and-drop reordering (pointer events)
    -------------------------------------------------------------------------- */
 
 let dragId = null;
+let dragRow = null;
+let dragActive = false;
+let dragStart = { x: 0, y: 0 };
+let dragTarget = null; // { id, after }
 const dragPointer = { x: 0, y: 0 };
 let dragScrollRaf = 0;
 
 // Auto-scroll while dragging a track near the top/bottom edge of the list.
 const DRAG_SCROLL_EDGE = 56;
 const DRAG_SCROLL_MAX_STEP = 18;
+const DRAG_THRESHOLD = 4;
 
 function clearDropIndicators() {
   ui.els.trackList.querySelectorAll(".is-drop-before, .is-drop-after").forEach((row) => {
@@ -1340,37 +2299,21 @@ function stopDragAutoScroll() {
   }
 }
 
-function endTrackDrag() {
-  stopDragAutoScroll();
-  ui.els.trackList.querySelector(".is-dragging")?.classList.remove("is-dragging");
-  dragId = null;
-  clearDropIndicators();
+function detachDragListeners() {
+  window.removeEventListener("pointermove", onTrackPointerMove);
+  window.removeEventListener("pointerup", onTrackPointerUp);
+  window.removeEventListener("pointercancel", onTrackPointerCancel);
 }
 
-function onTrackDragStart(event) {
-  if (!canReorderTracks()) {
-    event.preventDefault();
-    return;
-  }
-  const row = event.target.closest?.(".track");
-  if (!row || !ui.els.trackList.contains(row)) return;
-  dragId = row.dataset.id;
-  dragPointer.x = event.clientX;
-  dragPointer.y = event.clientY;
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = "move";
-    try {
-      event.dataTransfer.setData("text/plain", dragId);
-    } catch {
-      /* ignore */
-    }
-  }
-  // Fade the source row on the next tick so the browser's drag image keeps
-  // full opacity while the list itself highlights the dragged row.
-  window.setTimeout(() => {
-    if (dragId && dragId === row.dataset.id) row.classList.add("is-dragging");
-  }, 0);
-  startDragAutoScroll();
+function endTrackDrag() {
+  stopDragAutoScroll();
+  detachDragListeners();
+  dragRow?.classList.remove("is-dragging");
+  dragRow = null;
+  dragId = null;
+  dragActive = false;
+  dragTarget = null;
+  clearDropIndicators();
 }
 
 function rowAtPoint(x, y) {
@@ -1384,10 +2327,21 @@ function dropPlacement(row, clientY) {
   return clientY >= rect.top + rect.height / 2;
 }
 
-function highlightDropTarget(row, clientY) {
+function updateDragTarget(x, y) {
+  if (!dragId) return;
+  const row = rowAtPoint(x, y);
+  // Hovering over the source row keeps the last valid target (no flicker).
+  if (row && row.dataset.id === dragId) return;
+  if (!row) {
+    dragTarget = null;
+    clearDropIndicators();
+    return;
+  }
+  const after = dropPlacement(row, y);
+  if (dragTarget && dragTarget.id === row.dataset.id && dragTarget.after === after) return;
   clearDropIndicators();
-  if (!row || row.dataset.id === dragId) return;
-  row.classList.add(dropPlacement(row, clientY) ? "is-drop-after" : "is-drop-before");
+  row.classList.add(after ? "is-drop-after" : "is-drop-before");
+  dragTarget = { id: row.dataset.id, after };
 }
 
 function startDragAutoScroll() {
@@ -1396,7 +2350,7 @@ function startDragAutoScroll() {
 
 function stepDragAutoScroll() {
   dragScrollRaf = 0;
-  if (!dragId) return;
+  if (!dragId || !dragActive) return;
   const list = ui.els.list;
   const rect = list.getBoundingClientRect();
   const { x, y } = dragPointer;
@@ -1414,42 +2368,69 @@ function stepDragAutoScroll() {
     list.scrollTop = clamp(before + delta, 0, maxScroll);
     if (list.scrollTop !== before) {
       // Content scrolled under a stationary pointer: refresh the drop marker.
-      highlightDropTarget(rowAtPoint(x, y), y);
+      clearDropIndicators();
+      dragTarget = null;
+      updateDragTarget(x, y);
     }
   }
   dragScrollRaf = window.requestAnimationFrame(stepDragAutoScroll);
 }
 
-function onTrackDragOver(event) {
-  if (!dragId || !canReorderTracks()) return;
+function onTrackPointerDown(event) {
+  if (event.button !== 0 || !canReorderTracks()) return;
+  const grip = event.target.closest?.(".track__grip");
+  if (!grip) return;
+  const row = grip.closest(".track");
+  if (!row || !ui.els.trackList.contains(row)) return;
   event.preventDefault();
-  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  endTrackDrag();
+  dragId = row.dataset.id;
+  dragRow = row;
+  dragActive = false;
+  dragTarget = null;
+  dragStart = { x: event.clientX, y: event.clientY };
   dragPointer.x = event.clientX;
   dragPointer.y = event.clientY;
-  highlightDropTarget(rowAtPoint(event.clientX, event.clientY), event.clientY);
+  window.addEventListener("pointermove", onTrackPointerMove);
+  window.addEventListener("pointerup", onTrackPointerUp);
+  window.addEventListener("pointercancel", onTrackPointerCancel);
 }
 
-function onTrackDrop(event) {
-  if (!dragId || !canReorderTracks()) return;
-  event.preventDefault();
-  const row = rowAtPoint(event.clientX, event.clientY) || event.target.closest?.(".track");
-  if (!row || !ui.els.trackList.contains(row)) {
-    endTrackDrag();
-    return;
-  }
-  const after = dropPlacement(row, event.clientY);
-  const sourceId = dragId;
-  const targetId = row.dataset.id;
-  endTrackDrag();
-  if (sourceId && targetId && sourceId !== targetId) moveTrack(sourceId, targetId, after);
-}
-
-function onTrackDragLeave(event) {
+function onTrackPointerMove(event) {
   if (!dragId) return;
-  const related = event.relatedTarget;
-  if (related instanceof Node && ui.els.list.contains(related)) return;
-  clearDropIndicators();
+  dragPointer.x = event.clientX;
+  dragPointer.y = event.clientY;
+  if (!dragActive) {
+    const distance = Math.hypot(event.clientX - dragStart.x, event.clientY - dragStart.y);
+    if (distance < DRAG_THRESHOLD) return;
+    dragActive = true;
+    dragRow?.classList.add("is-dragging");
+    closeTrackMenu();
+    startDragAutoScroll();
+  }
+  event.preventDefault();
+  updateDragTarget(event.clientX, event.clientY);
 }
+
+function onTrackPointerUp(event) {
+  if (!dragId) return;
+  if (dragActive) updateDragTarget(event.clientX, event.clientY);
+  const wasActive = dragActive;
+  const sourceId = dragId;
+  const target = dragTarget;
+  endTrackDrag();
+  if (wasActive) {
+    suppressRowClickUntil = performance.now() + 250;
+    if (target && sourceId && target.id && target.id !== sourceId) {
+      moveTrack(sourceId, target.id, target.after);
+    }
+  }
+}
+
+function onTrackPointerCancel() {
+  endTrackDrag();
+}
+
 
 function bindEvents() {
   // Titlebar
@@ -1460,6 +2441,11 @@ function bindEvents() {
     setSettingsOpen(!settingsOpen);
   });
   ui.els.btnSettingsClose.addEventListener("click", () => setSettingsOpen(false));
+  ui.els.btnStats.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (statsOpen) closeStats();
+    else void openStats();
+  });
   ui.els.switchAutostart.addEventListener("change", () => {
     void changeAutostart(ui.els.switchAutostart.checked);
   });
@@ -1468,6 +2454,14 @@ function bindEvents() {
     ui.updateAutoRefreshUI(state.config.autoRefresh);
     saveConfigSoon();
   });
+  ui.els.switchNormalize.addEventListener("change", () => {
+    changeNormalization(ui.els.switchNormalize.checked);
+  });
+  ui.els.switchExplorer.addEventListener("change", () => {
+    void changeExplorerIntegration(ui.els.switchExplorer.checked);
+  });
+  ui.els.btnCheckUpdates.addEventListener("click", () => void checkForUpdates());
+  ui.els.btnOpenDataFolder.addEventListener("click", () => void openDataFolder());
   ui.els.sleepOptions.addEventListener("click", (event) => {
     const button = event.target.closest("[data-sleep]");
     if (button) armSleepTimer(button.dataset.sleep);
@@ -1511,6 +2505,7 @@ function bindEvents() {
   ui.els.searchInput.addEventListener("input", () => {
     state.query = ui.els.searchInput.value;
     ui.setSearchClearVisible(state.query.length > 0);
+    if (state.selection.size > 0) clearSelection({ render: false });
     scheduleSearchRender();
   });
   ui.els.searchInput.addEventListener("keydown", (event) => {
@@ -1543,37 +2538,211 @@ function bindEvents() {
   });
 
   // Track list (delegated)
+  ui.els.trackList.addEventListener("pointerdown", onTrackPointerDown);
   ui.els.trackList.addEventListener("click", (event) => {
     const row = event.target.closest(".track");
     if (!row) return;
+    if (event.target.closest(".track__grip")) return;
+    if (performance.now() < suppressRowClickUntil) return;
+    const id = row.dataset.id;
     if (event.target.closest('[data-action="favorite"]')) {
-      toggleFavorite(row.dataset.id);
+      toggleFavorite(id);
       return;
     }
-    void handleRowActivate(Number(row.dataset.index));
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      if (state.selection.has(id)) state.selection.delete(id);
+      else state.selection.add(id);
+      selectionAnchorId = id;
+      renderLibrary({ preserveScroll: true });
+      return;
+    }
+    if (event.shiftKey) {
+      event.preventDefault();
+      const visible = getVisibleTracks().map(({ track }) => track.id);
+      const anchor = visible.includes(selectionAnchorId) ? selectionAnchorId : id;
+      const from = visible.indexOf(anchor);
+      const to = visible.indexOf(id);
+      if (from >= 0 && to >= 0) {
+        const [start, end] = from <= to ? [from, to] : [to, from];
+        if (!event.ctrlKey && !event.metaKey) state.selection = new Set();
+        for (let i = start; i <= end; i++) state.selection.add(visible[i]);
+      } else {
+        state.selection.add(id);
+      }
+      selectionAnchorId = id;
+      renderLibrary({ preserveScroll: true });
+      return;
+    }
+    const index = Number(row.dataset.index);
+    if (state.selection.size > 0) clearSelection({ render: true });
+    selectionAnchorId = id;
+    void handleRowActivate(index);
+  });
+  ui.els.trackList.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".track");
+    if (!row) {
+      closeTrackMenu();
+      return;
+    }
+    event.preventDefault();
+    openTrackMenuForRow(row, event.clientX, event.clientY);
   });
   ui.els.trackList.addEventListener("keydown", (event) => {
+    const row = event.target.closest(".track");
+    if (!row) return;
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      openTrackMenuForRow(
+        row,
+        rect.left + Math.min(240, rect.width * 0.45),
+        rect.bottom - 6,
+      );
+      return;
+    }
     if (event.key !== "Enter") return;
     if (event.target.closest("button")) return; // native button activation
-    const row = event.target.closest(".track");
-    if (row) {
+    event.preventDefault();
+    void handleRowActivate(Number(row.dataset.index));
+  });
+
+  // Sortable column headers
+  ui.els.listHead.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-sort]");
+    if (button) applySort(button.dataset.sort);
+  });
+  ui.els.btnRevealCurrent.addEventListener("click", revealCurrentTrack);
+  ui.els.btnExportM3u.addEventListener("click", () => void exportPlaylist());
+
+  // Multi-selection action bar
+  ui.els.btnSelectionFav.addEventListener("click", () => {
+    const ids = selectedIds();
+    if (ids.length === 0) return;
+    const allFavorite = ids.every((id) => state.favorites.has(id));
+    toggleFavoriteMany(ids, !allFavorite);
+  });
+  ui.els.btnSelectionQueue.addEventListener("click", () => {
+    addToQueue(selectedIds());
+  });
+  ui.els.btnSelectionDelete.addEventListener("click", () => {
+    openDeleteConfirm(selectedIds());
+  });
+  ui.els.btnSelectionClear.addEventListener("click", () => clearSelection());
+
+  // Play queue popover
+  ui.els.btnQueue.addEventListener("click", (event) => {
+    event.stopPropagation();
+    setQueueOpen(!queueOpen);
+  });
+  ui.els.btnQueueClose.addEventListener("click", () => setQueueOpen(false));
+  ui.els.btnQueueClear.addEventListener("click", clearQueue);
+  ui.els.queueList.addEventListener("click", (event) => {
+    const remove = event.target.closest("[data-queue-remove]");
+    if (remove) {
+      removeFromQueue(remove.dataset.queueRemove);
+      return;
+    }
+    const playButton = event.target.closest("[data-queue-play]");
+    if (playButton) void playQueueItem(playButton.dataset.queuePlay);
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (!queueOpen) return;
+    if (ui.els.queuePanel.contains(event.target) || ui.els.btnQueue.contains(event.target)) {
+      return;
+    }
+    setQueueOpen(false);
+  });
+
+  // Track context menu (right-click / ContextMenu key)
+  ui.els.trackMenu.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-track-action]");
+    if (!item) return;
+    const ids = contextTrackIds.slice();
+    const action = item.dataset.trackAction;
+    closeTrackMenu();
+    if (ids.length === 0) return;
+    if (action === "reveal") void revealTrackById(ids[0]);
+    else if (action === "play-next") playNext(ids);
+    else if (action === "queue-add") addToQueue(ids);
+    else if (action === "favorite") {
+      const allFavorite = ids.every((id) => state.favorites.has(id));
+      toggleFavoriteMany(ids, !allFavorite);
+    } else if (action === "delete") openDeleteConfirm(ids);
+  });
+  ui.els.trackMenu.addEventListener("keydown", (event) => {
+    const count = ui.els.trackMenu.querySelectorAll('[role="menuitem"]:not([hidden])').length;
+    const index = ui.focusedTrackMenuItemIndex();
+    if (event.key === "ArrowDown") {
       event.preventDefault();
-      void handleRowActivate(Number(row.dataset.index));
+      ui.focusTrackMenuItem(index + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      ui.focusTrackMenuItem(index - 1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      ui.focusTrackMenuItem(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      ui.focusTrackMenuItem(Math.max(count - 1, 0));
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeTrackMenu({ restoreFocus: true });
+    } else if (event.key === "Tab") {
+      closeTrackMenu();
     }
   });
-  ui.els.trackList.addEventListener("dragstart", onTrackDragStart);
-  ui.els.list.addEventListener("dragover", onTrackDragOver);
-  ui.els.list.addEventListener("drop", onTrackDrop);
-  ui.els.list.addEventListener("dragleave", onTrackDragLeave);
-  ui.els.trackList.addEventListener("dragend", endTrackDrag);
-  // Keep the pointer position fresh even when the cursor leaves the list while
-  // dragging, so edge auto-scrolling keeps running at full speed.
-  document.addEventListener("dragover", (event) => {
-    if (!dragId) return;
-    dragPointer.x = event.clientX;
-    dragPointer.y = event.clientY;
+  document.addEventListener("pointerdown", (event) => {
+    if (ui.els.trackMenu.hidden) return;
+    if (ui.els.trackMenu.contains(event.target)) return;
+    closeTrackMenu();
+  });
+  ui.els.list.addEventListener("scroll", () => closeTrackMenu(), { passive: true });
+  window.addEventListener("resize", () => closeTrackMenu());
+  window.addEventListener("blur", () => closeTrackMenu());
+
+  // Confirmation dialog (track deletion, history clearing)
+  ui.els.btnConfirmCancel.addEventListener("click", () => closeConfirmDialog({ restoreFocus: true }));
+  ui.els.btnConfirmOk.addEventListener("click", () => confirmCurrentAction());
+  ui.els.confirmDialog.addEventListener("pointerdown", (event) => {
+    if (event.target === ui.els.confirmDialog) closeConfirmDialog({ restoreFocus: true });
   });
   ui.els.btnResetOrder.addEventListener("click", resetTrackOrder);
+
+  // Statistics dialog
+  ui.els.btnStatsClose.addEventListener("click", closeStats);
+  ui.els.btnClearHistory.addEventListener("click", () => {
+    if (state.history.length === 0) {
+      ui.showToast("История прослушиваний уже пуста", "info");
+      return;
+    }
+    openClearHistoryConfirm();
+  });
+  ui.els.statsOverlay.addEventListener("pointerdown", (event) => {
+    if (event.target === ui.els.statsOverlay) closeStats();
+  });
+  ui.els.statsTabs.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-stats-tab]");
+    if (!button) return;
+    state.statsTab = button.dataset.statsTab === "history" ? "history" : "overview";
+    renderStats();
+  });
+  ui.els.statsPeriods.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-stats-period]");
+    if (!button) return;
+    state.statsPeriod = button.dataset.statsPeriod;
+    renderStats();
+  });
+  ui.els.statsBody.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-stats-play]");
+    if (!button) return;
+    const id = button.dataset.statsPlay;
+    const index = state.trackIndex.get(id);
+    if (index == null) return;
+    closeStats();
+    void loadTrack(index, { autoplay: true, startAt: 0 });
+  });
 
   // Transport
   ui.els.btnPlay.addEventListener("click", () => void togglePlay());
@@ -1622,6 +2791,8 @@ function bindEvents() {
   audio.addEventListener("play", onPlay);
   audio.addEventListener("pause", onPause);
   audio.addEventListener("ended", () => {
+    flushHistoryProgress();
+    void finalizeHistorySession(true);
     if (sleepTimer?.mode === "end") {
       clearSleepTimer();
       finishPlaylist();
@@ -1641,8 +2812,13 @@ function bindEvents() {
   window.addEventListener("keydown", onGlobalKeydown);
 
   // Persist state when the page is hidden or about to unload
-  window.addEventListener("pagehide", () => void persistNow());
-  window.addEventListener("beforeunload", () => void persistNow());
+  const persistBeforeExit = () => {
+    flushHistoryProgress();
+    void finalizeHistorySession(false);
+    void persistNow();
+  };
+  window.addEventListener("pagehide", persistBeforeExit);
+  window.addEventListener("beforeunload", persistBeforeExit);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) void persistNow();
     visualizer.sync();
@@ -1666,7 +2842,13 @@ async function init() {
   ui.updateNowPlaying(null);
   ui.updateProgress(0, 0);
   ui.setSettingsOpen(false);
+  ui.setQueueOpen(false);
+  ui.setStatsOpen(false);
+  ui.setDropOverlayVisible(false);
   ui.updateSleepUI({ mode: "off", label: "Таймер выключен", active: false });
+  ui.renderQueue([]);
+  ui.setLibraryActionsVisible({ current: false, exportable: false });
+  ui.updateSelectionUI({ count: 0 });
 
   // Tray menu actions, global media keys and SMTC events arrive as events.
   try {
@@ -1710,19 +2892,49 @@ async function init() {
   }
 
   // Keep the Maximize / Restore button in sync with the real window state
-  // (Win+Up, snap layouts, titlebar double-click, etc.).
+  // (Win+Up, snap layouts, titlebar double-click, etc.) and remember the
+  // normal window bounds for the next launch.
   const mainWindow = api.currentWindow();
   if (mainWindow) {
     try {
       await mainWindow.onResized(() => {
         void syncMaximizeUI();
         void syncCompactWidth();
+        scheduleSaveWindowBounds();
+      });
+      await mainWindow.onMoved(() => {
+        scheduleSaveWindowBounds();
       });
     } catch (err) {
-      console.warn("onResized listener failed", err);
+      console.warn("window listeners failed", err);
     }
     await syncMaximizeUI();
   }
+
+  // Native file/folder drops onto the window.
+  try {
+    await api.onDragDropEvent((event) => {
+      const payload = event?.payload || {};
+      if (payload.type === "enter" || payload.type === "over") {
+        if (!state.config.compact) ui.setDropOverlayVisible(true);
+      } else if (payload.type === "leave") {
+        ui.setDropOverlayVisible(false);
+      } else if (payload.type === "drop") {
+        ui.setDropOverlayVisible(false);
+        const paths = Array.isArray(payload.paths) ? payload.paths : [];
+        const target = paths.find((path) => typeof path === "string" && path.length > 0);
+        if (target) void openTargetFromPath(target);
+      }
+    });
+  } catch (err) {
+    console.warn("onDragDropEvent listener failed", err);
+  }
+
+  // Application version in the settings popover.
+  api
+    .getAppVersion()
+    .then((version) => ui.updateSettingsVersion(version))
+    .catch((err) => console.warn("get_app_version failed", err));
 
   // 1. Load persisted config
   try {
@@ -1753,6 +2965,25 @@ async function init() {
     ? clamp(Math.round(savedCompactWidth), COMPACT_MIN_WIDTH, COMPACT_MAX_WIDTH)
     : 400;
   state.config.autoRefresh = state.config.autoRefresh !== false;
+  state.config.normalizeVolume = Boolean(state.config.normalizeVolume);
+  state.config.sortField = SORT_FIELDS.includes(state.config.sortField)
+    ? state.config.sortField
+    : null;
+  state.config.sortDir = state.config.sortDir === "desc" ? "desc" : "asc";
+  const savedX = state.config.windowX;
+  const savedY = state.config.windowY;
+  state.config.windowX =
+    typeof savedX === "number" && Number.isFinite(savedX) ? Math.round(savedX) : null;
+  state.config.windowY =
+    typeof savedY === "number" && Number.isFinite(savedY) ? Math.round(savedY) : null;
+  const savedWidth = Number(state.config.windowWidth);
+  const savedHeight = Number(state.config.windowHeight);
+  state.config.windowWidth = Number.isFinite(savedWidth) && savedWidth > 0
+    ? clamp(Math.round(savedWidth), WINDOW_MIN_WIDTH, WINDOW_MAX_SIZE)
+    : 1180;
+  state.config.windowHeight = Number.isFinite(savedHeight) && savedHeight > 0
+    ? clamp(Math.round(savedHeight), WINDOW_MIN_HEIGHT, WINDOW_MAX_SIZE)
+    : 760;
   state.config.trackOrder = Array.isArray(state.config.trackOrder)
     ? state.config.trackOrder.filter((id) => typeof id === "string" && id.length > 0)
     : [];
@@ -1772,8 +3003,11 @@ async function init() {
   ui.updateRepeatUI(state.config.repeat);
   ui.updatePinUI(state.config.alwaysOnTop);
   ui.updateAutoRefreshUI(state.config.autoRefresh);
+  ui.updateNormalizeUI(state.config.normalizeVolume);
+  ui.updateExplorerUI(false);
   ui.updateAutostartUI(false);
   void syncAutostartFromOS();
+  engine.setNormalization(1);
   setEqOpen(false);
   setSettingsOpen(false);
 
@@ -1800,6 +3034,7 @@ async function init() {
   } else {
     ui.updateCompactUI(false);
   }
+  configLoaded = true;
 
   // 4. Restore the music library and last played track
   const folder = state.config.musicFolder;

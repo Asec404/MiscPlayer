@@ -54,6 +54,20 @@ pub struct AppConfig {
     pub compact_width: f64,
     /// Automatically rescan the music folder when files are added or removed.
     pub auto_refresh: bool,
+    /// Last known normal-window outer top-left X in physical pixels.
+    pub window_x: Option<i32>,
+    /// Last known normal-window outer top-left Y in physical pixels.
+    pub window_y: Option<i32>,
+    /// Last known normal-window width in logical pixels (820..=10000).
+    pub window_width: u32,
+    /// Last known normal-window height in logical pixels (540..=10000).
+    pub window_height: u32,
+    /// Active library sort column: "title" | "artist" | "album" | "duration" | "fileName".
+    pub sort_field: Option<String>,
+    /// Sort direction: "asc" | "desc".
+    pub sort_dir: String,
+    /// Apply ReplayGain tags for volume normalisation.
+    pub normalize_volume: bool,
 }
 
 impl Default for AppConfig {
@@ -75,6 +89,13 @@ impl Default for AppConfig {
             compact: false,
             compact_width: 400.0,
             auto_refresh: true,
+            window_x: None,
+            window_y: None,
+            window_width: 1180,
+            window_height: 760,
+            sort_field: None,
+            sort_dir: "asc".to_string(),
+            normalize_volume: false,
         }
     }
 }
@@ -126,6 +147,19 @@ impl AppConfig {
         } else {
             400.0
         };
+        if !self.sort_field.as_deref().is_some_and(|field| {
+            matches!(
+                field,
+                "title" | "artist" | "album" | "duration" | "fileName"
+            )
+        }) {
+            self.sort_field = None;
+        }
+        if !matches!(self.sort_dir.as_str(), "asc" | "desc") {
+            self.sort_dir = "asc".to_string();
+        }
+        self.window_width = self.window_width.clamp(820, 10_000);
+        self.window_height = self.window_height.clamp(540, 10_000);
         self
     }
 }

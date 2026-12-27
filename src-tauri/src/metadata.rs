@@ -872,6 +872,8 @@ mod tests {
             album: String::new(),
             duration: 0.0,
             cover: None,
+            replay_gain: None,
+            replay_peak: None,
         };
         let candidates = vec![
             DeezerTrack {

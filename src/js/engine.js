@@ -45,6 +45,8 @@ export class AudioEngine {
 
     this.volume = 0.8;
     this.muted = false;
+    /** Linear volume multiplier from ReplayGain (1 = no normalisation). */
+    this.normalization = 1;
     this.bandValues = [0, 0, 0, 0, 0];
   }
 
@@ -82,7 +84,7 @@ export class AudioEngine {
       node.connect(analyser);
 
       const gain = ctx.createGain();
-      gain.gain.value = this.muted ? 0 : this.volume;
+      gain.gain.value = this.muted ? 0 : this.volume * this.normalization;
       analyser.connect(gain);
       gain.connect(ctx.destination);
 
@@ -135,9 +137,9 @@ export class AudioEngine {
     return ok;
   }
 
-  /** Push the current volume/mute state to the GainNode (or element fallback). */
+  /** Push the current volume/mute/normalisation state to the GainNode (or element fallback). */
   applyGain() {
-    const target = this.muted ? 0 : this.volume;
+    const target = this.muted ? 0 : this.volume * this.normalization;
     if (this.gain && this.ctx) {
       const now = this.ctx.currentTime;
       this.gain.gain.cancelScheduledValues(now);
@@ -157,6 +159,16 @@ export class AudioEngine {
 
   setMuted(muted) {
     this.muted = Boolean(muted);
+    this.applyGain();
+  }
+
+  /**
+   * Set the linear ReplayGain multiplier (1 disables normalisation).
+   * Clamped to a sane 0.05..4 range so a broken tag cannot blow up the output.
+   */
+  setNormalization(factor) {
+    const value = Number.isFinite(factor) ? Math.min(4, Math.max(0.05, factor)) : 1;
+    this.normalization = value;
     this.applyGain();
   }
 

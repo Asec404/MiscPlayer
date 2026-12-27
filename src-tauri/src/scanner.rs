@@ -21,7 +21,7 @@ use base64::Engine as _;
 use lofty::file::TaggedFile;
 use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::Tag;
+use lofty::tag::{ItemKey, Tag};
 use walkdir::WalkDir;
 
 use crate::metadata;
@@ -175,6 +175,23 @@ fn read_track(path: &Path) -> Result<ScannedTrack, String> {
         ),
         None => (None, None, String::new(), None),
     };
+    let (replay_gain, replay_peak) = match tag {
+        Some(tag) => (
+            tag.get_string(ItemKey::ReplayGainTrackGain)
+                .and_then(parse_gain_db)
+                .or_else(|| {
+                    tag.get_string(ItemKey::ReplayGainAlbumGain)
+                        .and_then(parse_gain_db)
+                }),
+            tag.get_string(ItemKey::ReplayGainTrackPeak)
+                .and_then(parse_peak)
+                .or_else(|| {
+                    tag.get_string(ItemKey::ReplayGainAlbumPeak)
+                        .and_then(parse_peak)
+                }),
+        ),
+        None => (None, None),
+    };
 
     let title_from_tag = tag_title.is_some();
     let artist_from_tag = tag_artist.is_some();
@@ -189,6 +206,8 @@ fn read_track(path: &Path) -> Result<ScannedTrack, String> {
         album,
         duration,
         cover,
+        replay_gain,
+        replay_peak,
     };
 
     Ok(ScannedTrack {
@@ -236,6 +255,22 @@ fn clean_optional(value: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
     value
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
+}
+
+/// Parse a ReplayGain gain string such as `"-6.50 dB"` into decibels.
+/// Absurd values outside ±40 dB are ignored so a broken tag cannot blow up
+/// the volume.
+fn parse_gain_db(raw: &str) -> Option<f64> {
+    let token = raw.split_whitespace().next()?;
+    let value: f64 = token.parse().ok()?;
+    (value.is_finite() && (-40.0..=40.0).contains(&value)).then_some(value)
+}
+
+/// Parse a ReplayGain peak string such as `"0.987654"` into a linear factor.
+fn parse_peak(raw: &str) -> Option<f64> {
+    let token = raw.split_whitespace().next()?;
+    let value: f64 = token.parse().ok()?;
+    (value.is_finite() && value > 0.0 && value <= 10.0).then_some(value)
 }
 
 /* --------------------------------------------------------------------------
@@ -642,5 +677,18 @@ mod tests {
         let mut cache = HashMap::new();
         assert!(local_cover(&dir, &mut cache).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_replaygain_tags() {
+        assert_eq!(parse_gain_db("-6.50 dB"), Some(-6.5));
+        assert_eq!(parse_gain_db("+3.2 dB"), Some(3.2));
+        assert_eq!(parse_gain_db("0.00"), Some(0.0));
+        assert_eq!(parse_gain_db("not a number"), None);
+        assert_eq!(parse_gain_db("999 dB"), None);
+        assert_eq!(parse_peak("0.987654"), Some(0.987654));
+        assert_eq!(parse_peak("0"), None);
+        assert_eq!(parse_peak("-1"), None);
+        assert_eq!(parse_peak("abc"), None);
     }
 }

@@ -3,13 +3,18 @@
 //! Command argument names are referenced by the JS layer in `src/js/api.js`.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
+use ureq::tls::{TlsConfig, TlsProvider};
 
 use crate::config::{AppConfig, AppState};
+use crate::history::{HistoryEntry, HistoryState};
 use crate::media::MediaState;
 use crate::models::{OpenTargetResult, ScanResult, Track};
 use crate::scanner;
@@ -20,8 +25,6 @@ const COMPACT_HEIGHT: f64 = 124.0;
 const COMPACT_MIN_WIDTH: f64 = 360.0;
 /// Largest allowed mini player width (logical pixels).
 const COMPACT_MAX_WIDTH: f64 = 720.0;
-/// Restored size of the main window when no previous size was remembered.
-const DEFAULT_WINDOW_SIZE: (f64, f64) = (1180.0, 760.0);
 /// Minimum size of the normal (non-compact) window (logical pixels).
 const MIN_WINDOW_SIZE: (f64, f64) = (820.0, 540.0);
 
@@ -56,6 +59,54 @@ fn clamp_window_to_monitor(
     let y = pos.y.clamp(top, max_y);
     if x != pos.x || y != pos.y {
         let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+/// Restore the saved normal-window size and position during startup.
+///
+/// The saved size is in logical pixels and the position is the physical
+/// top-left corner of the outer window. The position is clamped into the work
+/// area of the monitor it belongs to (or the first monitor), so a window that
+/// was saved on a disconnected monitor still opens on screen.
+pub(crate) fn restore_window_bounds(window: &tauri::WebviewWindow, config: &AppConfig) {
+    let monitors = window.available_monitors().unwrap_or_default();
+    let target = config.window_x.zip(config.window_y).and_then(|(x, y)| {
+        monitors
+            .iter()
+            .find(|monitor| {
+                let work = monitor.work_area();
+                let right = work.position.x.saturating_add(work.size.width as i32);
+                let bottom = work.position.y.saturating_add(work.size.height as i32);
+                x >= work.position.x && x < right && y >= work.position.y && y < bottom
+            })
+            .or_else(|| monitors.first())
+    });
+    let target = target.or_else(|| monitors.first());
+    if let Some(monitor) = target {
+        let scale = monitor.scale_factor().max(0.1);
+        let work = monitor.work_area();
+        let width =
+            ((config.window_width as f64 * scale).round() as u32).clamp(1, work.size.width.max(1));
+        let height = ((config.window_height as f64 * scale).round() as u32)
+            .clamp(1, work.size.height.max(1));
+        if let (Some(x), Some(y)) = (config.window_x, config.window_y) {
+            let left = work.position.x;
+            let top = work.position.y;
+            let right = left.saturating_add(work.size.width as i32);
+            let bottom = top.saturating_add(work.size.height as i32);
+            let max_x = right.saturating_sub(width as i32).max(left);
+            let max_y = bottom.saturating_sub(height as i32).max(top);
+            let _ = window.set_position(PhysicalPosition::new(
+                x.clamp(left, max_x),
+                y.clamp(top, max_y),
+            ));
+        }
+        let _ = window.set_size(PhysicalSize::new(width, height));
+    } else {
+        let _ = window.set_size(LogicalSize::new(
+            config.window_width as f64,
+            config.window_height as f64,
+        ));
     }
 }
 
@@ -271,7 +322,8 @@ pub fn set_compact_mode(
             .main_window_size
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (logical_width, logical_height) = saved.unwrap_or(DEFAULT_WINDOW_SIZE);
+        let (logical_width, logical_height) =
+            saved.unwrap_or((config.window_width as f64, config.window_height as f64));
         let logical_width = logical_width.max(MIN_WINDOW_SIZE.0);
         let logical_height = logical_height.max(MIN_WINDOW_SIZE.1);
 
@@ -282,6 +334,8 @@ pub fn set_compact_mode(
         if let Some(monitor) = monitor {
             let work = monitor.work_area();
             let scale = monitor.scale_factor().max(0.1);
+            let left = work.position.x;
+            let top = work.position.y;
             let work_width = work.size.width.max(1);
             let work_height = work.size.height.max(1);
             // The minimum size must never exceed the monitor's usable area.
@@ -298,6 +352,18 @@ pub fn set_compact_mode(
             window
                 .set_size(PhysicalSize::new(width, height))
                 .map_err(|err| err.to_string())?;
+            if saved.is_none() {
+                if let (Some(x), Some(y)) = (config.window_x, config.window_y) {
+                    let right = left.saturating_add(work_width as i32);
+                    let bottom = top.saturating_add(work_height as i32);
+                    let max_x = right.saturating_sub(width as i32).max(left);
+                    let max_y = bottom.saturating_sub(height as i32).max(top);
+                    let _ = window.set_position(PhysicalPosition::new(
+                        x.clamp(left, max_x),
+                        y.clamp(top, max_y),
+                    ));
+                }
+            }
             clamp_window_to_monitor(&window, &monitor, width, height);
         } else {
             window
@@ -441,6 +507,53 @@ pub async fn open_target(
     })
 }
 
+/// Move a track file to the OS Recycle Bin (Windows Recycle Bin).
+///
+/// The frontend releases the `<audio>` source before calling this when the
+/// track is currently loaded, so the file is not locked by the media engine.
+#[tauri::command]
+pub async fn delete_track(path: String) -> Result<(), String> {
+    let target = normalize_path(Path::new(&path));
+    if !target.is_file() {
+        return Err(format!("Файл не найден: {path}"));
+    }
+    if !scanner::is_supported_audio(&target) {
+        return Err(format!(
+            "Неподдерживаемый формат файла: {}",
+            target.display()
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || trash::delete(&target))
+        .await
+        .map_err(|err| format!("Удаление было прервано: {err}"))?
+        .map_err(|err| format!("Не удалось переместить файл в корзину: {err}"))
+}
+
+/// Show a track file in Windows Explorer with the file selected.
+#[tauri::command]
+pub fn reveal_track(path: String) -> Result<(), String> {
+    let target = normalize_path(Path::new(&path));
+    if !target.exists() {
+        return Err(format!("Файл не найден: {path}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", target.display()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Не удалось открыть проводник: {err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        Err("Проводник доступен только в Windows".to_string())
+    }
+}
+
 /// Update the OS media overlay (SMTC) with the current track metadata.
 #[tauri::command]
 pub fn update_media_metadata(
@@ -468,6 +581,379 @@ pub fn update_media_playback(
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+/* --------------------------------------------------------------------------
+Tray tooltip
+-------------------------------------------------------------------------- */
+
+/// Update the tray icon tooltip with the current track ("MiscPlayer — …").
+/// `None` (or an empty string) resets it to the plain application name.
+#[tauri::command]
+pub fn update_tray_tooltip(app: AppHandle, text: Option<String>) -> Result<(), String> {
+    let Some(tray) = app.tray_by_id("miscplayer-tray") else {
+        return Ok(());
+    };
+    let tooltip = match text.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => format!("MiscPlayer — {value}"),
+        _ => "MiscPlayer".to_string(),
+    };
+    // Windows truncates tray tooltips at 127 characters (including the NUL).
+    let limited: String = tooltip.chars().take(120).collect();
+    tray.set_tooltip(Some(limited))
+        .map_err(|err| format!("Не удалось обновить подсказку трея: {err}"))
+}
+
+/* --------------------------------------------------------------------------
+M3U playlist export
+-------------------------------------------------------------------------- */
+
+/// One track written to an M3U playlist by `export_m3u`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct M3uTrack {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration: f64,
+}
+
+fn single_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Write the given tracks as an extended M3U8 playlist (UTF-8 with BOM).
+#[tauri::command]
+pub fn export_m3u(path: String, tracks: Vec<M3uTrack>) -> Result<(), String> {
+    let mut target = PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("Не указан путь для сохранения плейлиста".to_string());
+    }
+    if target.extension().is_none() {
+        target.set_extension("m3u8");
+    }
+    let mut content = String::from("\u{feff}#EXTM3U\n");
+    for track in &tracks {
+        let title = single_line(&track.title);
+        let artist = single_line(&track.artist);
+        let label = match (artist.is_empty(), title.is_empty()) {
+            (false, false) => format!("{artist} - {title}"),
+            (true, false) => title,
+            (false, true) => artist,
+            (true, true) => single_line(&track.path),
+        };
+        let seconds = if track.duration.is_finite() && track.duration > 0.0 {
+            track.duration.round() as i64
+        } else {
+            -1
+        };
+        content.push_str(&format!("#EXTINF:{seconds},{label}\n{}\n", track.path));
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Не удалось создать папку для плейлиста: {err}"))?;
+        }
+    }
+    let mut file = std::fs::File::create(&target)
+        .map_err(|err| format!("Не удалось создать файл {}: {err}", target.display()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|err| format!("Не удалось записать плейлист {}: {err}", target.display()))
+}
+
+/* --------------------------------------------------------------------------
+Application info, updates, data folder, Explorer integration
+-------------------------------------------------------------------------- */
+
+const RELEASES_API_URL: &str = "https://api.github.com/repos/Asec404/MiscPlayer/releases/latest";
+
+/// Result of the "Проверить обновления" check.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub url: String,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+}
+
+fn version_parts(version: &str) -> Vec<u64> {
+    version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// Compare two dotted version strings (`0.2.1` > `0.2.0`).
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let latest = version_parts(latest);
+    let current = version_parts(current);
+    let len = latest.len().max(current.len());
+    for index in 0..len {
+        let a = latest.get(index).copied().unwrap_or(0);
+        let b = current.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+/// Current application version (from `Cargo.toml` / `tauri.conf.json`).
+#[tauri::command]
+pub fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+/// Ask GitHub for the latest published release and compare it with the
+/// running version. Never downloads or installs anything by itself.
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+    let current_version = app.package_info().version.to_string();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(8)))
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .build()
+        .new_agent();
+    let release: GithubRelease = tauri::async_runtime::spawn_blocking(move || {
+        let mut response = agent
+            .get(RELEASES_API_URL)
+            .header("User-Agent", "MiscPlayer")
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|err| format!("Не удалось проверить обновления: {err}"))?;
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| format!("Не удалось прочитать ответ GitHub: {err}"))?;
+        serde_json::from_str::<GithubRelease>(&body)
+            .map_err(|err| format!("Некорректный ответ GitHub: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Проверка обновлений была прервана: {err}"))??;
+
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if latest_version.is_empty() {
+        return Err("На GitHub пока нет опубликованных релизов".to_string());
+    }
+    let url = if release.html_url.trim().is_empty() {
+        "https://github.com/Asec404/MiscPlayer/releases".to_string()
+    } else {
+        release.html_url.trim().to_string()
+    };
+    let has_update = is_newer_version(&latest_version, &current_version);
+    Ok(UpdateInfo {
+        current_version,
+        latest_version,
+        url,
+        has_update,
+    })
+}
+
+/// Open an http(s) URL in the user's default browser.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Можно открыть только http(s)-ссылку".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Не удалось открыть ссылку: {err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+        Err("Открытие ссылки поддерживается только в Windows".to_string())
+    }
+}
+
+/// Show the application data folder (config, caches, listening history) in
+/// Windows Explorer.
+#[tauri::command]
+pub fn open_data_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.data_dir().to_path_buf();
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("Не удалось создать папку данных: {err}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = &app;
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("Не удалось открыть папку данных: {err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = &app;
+        Err("Проводник доступен только в Windows".to_string())
+    }
+}
+
+/// Registry classes that receive the "Открыть в MiscPlayer" context-menu verb.
+#[cfg(target_os = "windows")]
+const EXPLORER_VERB_CLASSES: [(&str, &str); 7] = [
+    (r"Directory\shell", "%V"),
+    (r"Directory\Background\shell", "%V"),
+    (r"SystemFileAssociations\.mp3\shell", "%1"),
+    (r"SystemFileAssociations\.flac\shell", "%1"),
+    (r"SystemFileAssociations\.ogg\shell", "%1"),
+    (r"SystemFileAssociations\.wav\shell", "%1"),
+    (r"SystemFileAssociations\.m4a\shell", "%1"),
+];
+
+#[cfg(target_os = "windows")]
+const EXPLORER_VERB_KEY: &str = "MiscPlayer";
+
+#[cfg(target_os = "windows")]
+fn explorer_exe_string() -> String {
+    std::env::current_exe()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "MiscPlayer.exe".to_string())
+}
+
+/// Whether the Explorer context-menu entries are currently registered.
+#[tauri::command]
+pub fn get_explorer_integration() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let classes = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Classes")
+            .map_err(|err| format!("Не удалось прочитать реестр: {err}"))?;
+        let command_path = format!(r"Directory\shell\{EXPLORER_VERB_KEY}\command");
+        Ok(classes.open_subkey(command_path).is_ok())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
+/// Add or remove the "Открыть в MiscPlayer" item in the Explorer context menu
+/// for folders and supported audio files (per-user HKCU keys, no admin rights).
+#[tauri::command]
+pub fn set_explorer_integration(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+        use winreg::RegKey;
+        let classes = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(r"Software\Classes", KEY_READ | KEY_WRITE)
+            .map_err(|err| format!("Не удалось открыть реестр: {err}"))?;
+        let exe = explorer_exe_string();
+        if enabled {
+            for (base, placeholder) in EXPLORER_VERB_CLASSES {
+                let verb_path = format!(r"{base}\{EXPLORER_VERB_KEY}");
+                let (verb, _) = classes
+                    .create_subkey(&verb_path)
+                    .map_err(|err| format!("Не удалось записать пункт меню Проводника: {err}"))?;
+                verb.set_value("", &"Открыть в MiscPlayer")
+                    .map_err(|err| format!("Не удалось записать пункт меню Проводника: {err}"))?;
+                verb.set_value("Icon", &format!("\"{exe}\",0"))
+                    .map_err(|err| format!("Не удалось записать значок пункта меню: {err}"))?;
+                let (command, _) = verb
+                    .create_subkey("command")
+                    .map_err(|err| format!("Не удалось записать команду пункта меню: {err}"))?;
+                command
+                    .set_value("", &format!("\"{exe}\" \"{placeholder}\""))
+                    .map_err(|err| format!("Не удалось записать команду пункта меню: {err}"))?;
+            }
+        } else {
+            for (base, _) in EXPLORER_VERB_CLASSES {
+                let verb_path = format!(r"{base}\{EXPLORER_VERB_KEY}");
+                match classes.delete_subkey_all(&verb_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("Не удалось удалить пункт меню Проводника: {err}"))
+                    }
+                }
+            }
+        }
+        get_explorer_integration()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Err("Интеграция с Проводником поддерживается только в Windows".to_string())
+    }
+}
+
+/* --------------------------------------------------------------------------
+Listening history
+-------------------------------------------------------------------------- */
+
+/// All recorded listening sessions (oldest first).
+#[tauri::command]
+pub fn get_history(state: State<'_, HistoryState>) -> Vec<HistoryEntry> {
+    state.snapshot()
+}
+
+/// Start a new playback session and return the created entry.
+#[tauri::command]
+pub fn history_start(
+    state: State<'_, HistoryState>,
+    track_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+) -> Result<HistoryEntry, String> {
+    state.start(track_id, title, artist, album, duration)
+}
+
+/// Update/finalise a playback session. Sessions shorter than 2 seconds that
+/// were not played to the end are discarded.
+#[tauri::command]
+pub fn history_finish(
+    state: State<'_, HistoryState>,
+    id: u64,
+    listened: f64,
+    completed: bool,
+) -> Result<(), String> {
+    state.finish(id, listened, completed)
+}
+
+/// Remove every recorded session.
+#[tauri::command]
+pub fn clear_history(state: State<'_, HistoryState>) -> Result<(), String> {
+    state.clear()
 }
 
 /// Extract the first non-flag argument after the executable name.
@@ -519,6 +1005,8 @@ mod tests {
             album: String::new(),
             duration: 0.0,
             cover: None,
+            replay_gain: None,
+            replay_peak: None,
         }
     }
 
@@ -537,6 +1025,16 @@ mod tests {
         apply_track_order(&mut tracks, &[]);
         let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn compares_versions_for_update_check() {
+        assert!(is_newer_version("0.2.1", "0.2.0"));
+        assert!(is_newer_version("0.10.0", "0.9.9"));
+        assert!(is_newer_version("1.0", "0.9.9"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.1"));
+        assert_eq!(version_parts("v0.2.1"), vec![0, 2, 1]);
     }
 
     #[test]

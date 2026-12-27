@@ -7,6 +7,7 @@
 //! - `metadata`     — online cover/album enrichment (Deezer) with disk cache
 //! - `library_watch`— lightweight folder polling for automatic rescans
 //! - `media`        — Windows SMTC (system media overlay) integration
+//! - `history`      — listening history persisted to `history.json`
 //! - `commands`     — `#[tauri::command]` handlers invoked from the frontend
 //! - `shortcuts`    — global media keys via `tauri-plugin-global-shortcut`
 //! - `tray`         — system tray icon + context menu
@@ -14,6 +15,7 @@
 
 mod commands;
 mod config;
+mod history;
 mod library_watch;
 mod media;
 mod metadata;
@@ -23,6 +25,7 @@ mod shortcuts;
 mod tray;
 
 use config::{load_config, AppState};
+use history::HistoryState;
 use tauri::{Emitter, Manager};
 
 pub fn run() {
@@ -65,9 +68,23 @@ pub fn run() {
             commands::set_autostart,
             commands::take_launch_target,
             commands::open_target,
+            commands::delete_track,
+            commands::reveal_track,
             commands::update_media_metadata,
             commands::update_media_playback,
             commands::quit_app,
+            commands::update_tray_tooltip,
+            commands::export_m3u,
+            commands::get_app_version,
+            commands::check_for_updates,
+            commands::open_external_url,
+            commands::open_data_folder,
+            commands::get_explorer_integration,
+            commands::set_explorer_integration,
+            commands::get_history,
+            commands::history_start,
+            commands::history_finish,
+            commands::clear_history,
         ])
         .setup(move |app| {
             let handle = app.handle();
@@ -79,11 +96,17 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_always_on_top(config.always_on_top);
+                if !config.compact {
+                    commands::restore_window_bounds(&window, &config);
+                }
             }
 
             let state = AppState::new(config_path, config);
             state.set_pending_open(launch_target);
             app.manage(state);
+
+            let history_state = HistoryState::load(&app_data_dir);
+            app.manage(history_state);
 
             let media_state = media::create(handle);
             app.manage(media_state);

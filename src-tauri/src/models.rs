@@ -25,6 +25,12 @@ pub struct Track {
     pub duration: f64,
     /// Embedded cover art as a `data:image/...;base64,...` URI.
     pub cover: Option<String>,
+    /// ReplayGain gain in dB (track gain, falling back to album gain), if tagged.
+    #[serde(default)]
+    pub replay_gain: Option<f64>,
+    /// ReplayGain peak (linear, typically 0..1), if tagged.
+    #[serde(default)]
+    pub replay_peak: Option<f64>,
 }
 
 /// Result of scanning a folder with music.

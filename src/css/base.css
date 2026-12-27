@@ -530,8 +530,9 @@ body.is-compact .titlebar__btn .icon {
   height: 13px;
 }
 
-/* The mini player has no room for the settings panel. */
+/* The mini player has no room for the settings panel or statistics dialog. */
 body.is-compact #btnMaximize,
+body.is-compact #btnStats,
 body.is-compact #btnSettings {
   display: none;
 }

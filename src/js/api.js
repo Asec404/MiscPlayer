@@ -48,6 +48,12 @@ export const api = {
   /** Open a folder or audio file as the library / current track. */
   openTarget: (path) => invoke("open_target", { path }),
 
+  /** Move a track file to the Recycle Bin. */
+  deleteTrack: (path) => invoke("delete_track", { path }),
+
+  /** Show a track file in Windows Explorer (selected). */
+  revealTrack: (path) => invoke("reveal_track", { path }),
+
   /** Publish the current track to the OS media overlay (SMTC). */
   updateMediaMetadata: (metadata) => invoke("update_media_metadata", metadata),
 
@@ -57,6 +63,53 @@ export const api = {
 
   /** Exit the process after the frontend has flushed its config. */
   quitApp: () => invoke("quit_app"),
+
+  /** Update the tray tooltip with the current track (null resets it). */
+  updateTrayTooltip: (text) => invoke("update_tray_tooltip", { text }),
+
+  /** Write tracks as an extended M3U8 playlist. */
+  exportM3u: (path, tracks) => invoke("export_m3u", { path, tracks }),
+
+  /** Application version from the backend. */
+  getAppVersion: () => invoke("get_app_version"),
+
+  /** Ask GitHub for the latest release (never downloads anything). */
+  checkForUpdates: () => invoke("check_for_updates"),
+
+  /** Open an http(s) URL in the default browser. */
+  openExternalUrl: (url) => invoke("open_external_url", { url }),
+
+  /** Show the application data folder (config, history, caches). */
+  openDataFolder: () => invoke("open_data_folder"),
+
+  /** Whether the "Открыть в MiscPlayer" Explorer context-menu item is set. */
+  getExplorerIntegration: () => invoke("get_explorer_integration"),
+
+  /** Add/remove the Explorer context-menu item (HKCU). */
+  setExplorerIntegration: (enabled) => invoke("set_explorer_integration", { enabled }),
+
+  /** Recorded listening sessions (oldest first). */
+  getHistory: () => invoke("get_history"),
+
+  /** Start a playback session → created history entry. */
+  historyStart: (entry) => invoke("history_start", entry),
+
+  /** Update/finalise a playback session. */
+  historyFinish: (id, listened, completed) =>
+    invoke("history_finish", { id, listened, completed }),
+
+  /** Remove all recorded listening sessions. */
+  clearHistory: () => invoke("clear_history"),
+
+  /** Native save-file dialog → absolute path or null on cancel. */
+  saveFileDialog: (options) =>
+    isTauri ? tauri.dialog.save(options) : Promise.resolve(null),
+
+  /** Listen for native file/folder drops onto the window. Returns an unlisten fn. */
+  onDragDropEvent: (handler) => {
+    const win = isTauri ? tauri.window.getCurrentWindow() : null;
+    return win ? win.onDragDropEvent(handler) : Promise.resolve(() => {});
+  },
 
   /** Turn an absolute file path into an asset-protocol URL for <audio>. */
   convertFileSrc: (path) => (isTauri ? tauri.core.convertFileSrc(path) : path),
